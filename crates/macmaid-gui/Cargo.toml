@@ -18,6 +18,29 @@ path = "src/main.rs"
 macmaid-core = { workspace = true }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "wgpu", "accesskit"] }
 egui_extras = { version = "0.31", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }
+
+# Local bundle icons are read through AppKit on macOS only; every other platform keeps the
+# shared drawn glyph. The bindings are already part of the workspace dependency graph.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+    "NSBitmapImageRep",
+    "NSWorkspace",
+    "objc2-core-foundation",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSData", "NSGeometry", "NSDictionary"] }
+
+[dev-dependencies]
+# Headless progress regressions scan a disposable fake home instead of a real folder.
+tempfile = { workspace = true }
+# Developer-only screenshot harness: reads the metadata of explicitly selected local bundles.
+plist = { workspace = true }

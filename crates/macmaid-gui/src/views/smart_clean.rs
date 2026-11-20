@@ -1,7 +1,13 @@
+use crate::icons::{icon, Icon};
+use crate::scan_progress::ActiveScan;
 use crate::theme::ThemeMode;
+use crate::views::widgets::{
+    card_frame, empty_state, page_header, row_frame, scan_progress_indicator, selection_button,
+    summary_bar, trailing_label,
+};
 use eframe::egui::{self, RichText};
+use macmaid_core::i18n::{translate, Language};
 use macmaid_core::models::{CleanupItem, CleanupProfile};
-use macmaid_core::review::AUTHORIZATION_MANAGER;
 use macmaid_core::system::human_bytes;
 use std::collections::HashSet;
 
@@ -10,9 +16,9 @@ pub struct SmartCleanViewState {
     pub include_trash: bool,
     pub include_system_temp: bool,
     pub is_scanning: bool,
+    pub has_scanned: bool,
     pub items: Vec<CleanupItem>,
     pub selected_ids: HashSet<String>,
-    pub status_msg: String,
 }
 
 impl Default for SmartCleanViewState {
@@ -22,9 +28,9 @@ impl Default for SmartCleanViewState {
             include_trash: false,
             include_system_temp: false,
             is_scanning: false,
+            has_scanned: false,
             items: Vec::new(),
             selected_ids: HashSet::new(),
-            status_msg: "Ready to scan for safe cleanup candidates".into(),
         }
     }
 }
@@ -43,285 +49,194 @@ pub fn render_smart_clean_view(
     ui: &mut egui::Ui,
     theme: &ThemeMode,
     state: &mut SmartCleanViewState,
-    is_turkish: bool,
+    progress: Option<&ActiveScan>,
+    language: Language,
 ) -> SmartCleanAction {
     let mut action = SmartCleanAction::None;
+    let t = |key| translate(key, language);
 
-    // Header & Toolbar
-    egui::Frame::NONE
-        .fill(theme.card_bg())
-        .stroke(theme.card_border())
-        .corner_radius(theme.corner_radius_md())
-        .inner_margin(10.0)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let profile_label = if is_turkish { "Profil:" } else { "Profile:" };
-                ui.label(RichText::new(profile_label).strong());
+    if page_header(
+        ui,
+        theme,
+        t("Smart Clean"),
+        t("Review caches, logs and rebuildable files before removing anything."),
+        t("Scan Now"),
+        !state.is_scanning,
+    ) {
+        action = SmartCleanAction::TriggerScan {
+            profile: state.profile,
+            include_trash: state.include_trash,
+            include_system_temp: state.include_system_temp,
+        };
+    }
 
-                let profiles = [
-                    (
-                        CleanupProfile::Safe,
-                        if is_turkish { "Güvenli" } else { "Safe" },
-                    ),
-                    (
-                        CleanupProfile::Deep,
-                        if is_turkish { "Derin" } else { "Deep" },
-                    ),
-                    (
-                        CleanupProfile::Developer,
-                        if is_turkish {
-                            "Geliştirici"
-                        } else {
-                            "Developer"
-                        },
-                    ),
-                    (
-                        CleanupProfile::Aggressive,
-                        if is_turkish { "Agresif" } else { "Aggressive" },
-                    ),
-                ];
-
-                for (p, label) in profiles {
-                    let is_active = state.profile == p;
-                    let btn = egui::Button::new(RichText::new(label).strong()).fill(if is_active {
-                        theme.accent()
-                    } else {
-                        theme.card_bg()
-                    });
-                    if ui.add(btn).clicked() {
-                        AUTHORIZATION_MANAGER.bump_generation("clean");
-                        state.profile = p;
-                    }
+    scan_progress_indicator(ui, theme, progress, language);
+    ui.add_space(10.0);
+    card_frame(theme, 11).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("{}:", t("Profile"))).strong());
+            for (profile, key) in [
+                (CleanupProfile::Safe, "Safe"),
+                (CleanupProfile::Deep, "Deep"),
+                (CleanupProfile::Developer, "Developer"),
+                (CleanupProfile::Aggressive, "Aggressive"),
+            ] {
+                if selection_button(ui, theme, t(key), state.profile == profile) {
+                    state.profile = profile;
+                    state.items.clear();
+                    state.selected_ids.clear();
+                    state.has_scanned = false;
                 }
-
-                ui.separator();
-                let trash_label = if is_turkish {
-                    "Çöp Sepeti Dahil"
-                } else {
-                    "Include Trash"
-                };
-                let temp_label = if is_turkish {
-                    "Sistem Geçici Dosyaları"
-                } else {
-                    "System Temp"
-                };
-                if ui.checkbox(&mut state.include_trash, trash_label).changed() {
-                    AUTHORIZATION_MANAGER.bump_generation("clean");
-                }
-                if ui
-                    .checkbox(&mut state.include_system_temp, temp_label)
-                    .changed()
-                {
-                    AUTHORIZATION_MANAGER.bump_generation("clean");
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let scan_text = if is_turkish {
-                        "⚡ Şimdi Tara"
-                    } else {
-                        "⚡ Scan Now"
-                    };
-                    let scan_btn = egui::Button::new(
-                        RichText::new(scan_text)
-                            .color(eframe::egui::Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(theme.accent());
-
-                    if ui.add_enabled(!state.is_scanning, scan_btn).clicked() {
-                        AUTHORIZATION_MANAGER.bump_generation("clean");
-                        action = SmartCleanAction::TriggerScan {
-                            profile: state.profile,
-                            include_trash: state.include_trash,
-                            include_system_temp: state.include_system_temp,
-                        };
-                    }
-                });
-            });
+            }
+            ui.separator();
+            ui.checkbox(&mut state.include_trash, t("Include Trash"));
+            ui.checkbox(&mut state.include_system_temp, t("System Temp"));
         });
+    });
 
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 
-    // Summary Card if scan completed
     if !state.items.is_empty() {
         let selected_bytes: u64 = state
             .items
             .iter()
-            .filter(|it| state.selected_ids.contains(&it.id))
-            .map(|it| it.estimated_bytes)
+            .filter(|item| state.selected_ids.contains(&item.id))
+            .map(|item| item.estimated_bytes)
             .sum();
-
-        egui::Frame::NONE
-            .fill(theme.card_bg())
-            .stroke(theme.card_border())
-            .corner_radius(theme.corner_radius_md())
-            .inner_margin(10.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let summary_text = if is_turkish {
-                        format!("Temizlik İçin Seçilen: {}", human_bytes(selected_bytes))
-                    } else {
-                        format!("Selected for cleanup: {}", human_bytes(selected_bytes))
-                    };
-                    ui.label(
-                        RichText::new(summary_text)
-                            .size(15.0)
-                            .color(theme.accent())
-                            .strong(),
-                    );
-                    let count_text = if is_turkish {
-                        format!(
-                            "({} / {} öğe seçildi)",
-                            state.selected_ids.len(),
-                            state.items.len()
-                        )
-                    } else {
-                        format!(
-                            "({} / {} items selected)",
-                            state.selected_ids.len(),
-                            state.items.len()
-                        )
-                    };
-                    ui.label(count_text);
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let can_clean = !state.selected_ids.is_empty();
-                        let clean_text = if is_turkish {
-                            "Seçilenleri Temizle"
-                        } else {
-                            "Clean Selected"
-                        };
-                        let clean_btn = egui::Button::new(
-                            RichText::new(clean_text)
-                                .color(eframe::egui::Color32::WHITE)
-                                .strong(),
-                        )
-                        .fill(if can_clean {
-                            theme.danger()
-                        } else {
-                            theme.text_secondary()
-                        });
-
-                        if ui.add_enabled(can_clean, clean_btn).clicked() {
-                            let to_clean: Vec<CleanupItem> = state
-                                .items
-                                .iter()
-                                .filter(|it| state.selected_ids.contains(&it.id))
-                                .cloned()
-                                .collect();
-                            action = SmartCleanAction::StageClean(to_clean);
-                        }
-
-                        let sel_all_text = if is_turkish {
-                            "Tümünü Seç"
-                        } else {
-                            "Select All"
-                        };
-                        if ui.button(sel_all_text).clicked() {
-                            AUTHORIZATION_MANAGER.bump_generation("clean");
-                            state.selected_ids =
-                                state.items.iter().map(|it| it.id.clone()).collect();
-                        }
-
-                        let desel_all_text = if is_turkish {
-                            "Seçimi Kaldır"
-                        } else {
-                            "Deselect All"
-                        };
-                        if ui.button(desel_all_text).clicked() {
-                            AUTHORIZATION_MANAGER.bump_generation("clean");
-                            state.selected_ids.clear();
-                        }
-                    });
-                });
+        if summary_bar(
+            ui,
+            theme,
+            &format!(
+                "{} {} · {}",
+                human_bytes(selected_bytes),
+                t("selected"),
+                state.items.len()
+            ),
+            t("Estimated size is not a guarantee of reclaimed space."),
+            t("Clean"),
+            !state.selected_ids.is_empty(),
+        ) {
+            let selected = state
+                .items
+                .iter()
+                .filter(|item| state.selected_ids.contains(&item.id))
+                .cloned()
+                .collect::<Vec<_>>();
+            action = SmartCleanAction::StageClean(selected);
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button(t("Select All")).clicked() {
+                state.selected_ids = state.items.iter().map(|item| item.id.clone()).collect();
+            }
+            if ui.button(t("Deselect All")).clicked() {
+                state.selected_ids.clear();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                trailing_label(
+                    ui,
+                    RichText::new(format!(
+                        "{} / {} {}",
+                        state.selected_ids.len(),
+                        state.items.len(),
+                        t("items")
+                    ))
+                    .size(11.0)
+                    .color(theme.text_secondary()),
+                );
             });
+        });
         ui.add_space(8.0);
     }
 
-    // Candidate List
     egui::ScrollArea::vertical().show(ui, |ui| {
         if state.is_scanning {
-            ui.vertical_centered(|ui| {
-                ui.add_space(40.0);
-                ui.spinner();
-                ui.add_space(8.0);
-                let scanning_text = if is_turkish {
-                    "Temizlenebilir öğeler taranıyor..."
-                } else {
-                    &state.status_msg
-                };
-                ui.label(
-                    RichText::new(scanning_text)
-                        .size(13.0)
-                        .color(theme.accent()),
-                );
-            });
+            empty_state(ui, theme, t("Scanning..."), progress.is_none());
         } else if state.items.is_empty() {
-            ui.vertical_centered(|ui| {
-                ui.add_space(40.0);
-                let empty_text = if is_turkish {
-                    "Henüz taranmış öğe yok. Adayları listelemek için 'Şimdi Tara' düğmesine tıklayın."
+            empty_state(
+                ui,
+                theme,
+                if state.has_scanned {
+                    t("No items found.")
                 } else {
-                    "No items scanned yet. Click 'Scan Now' to inspect cleanup candidates."
-                };
-                ui.label(
-                    RichText::new(empty_text)
-                        .size(13.0)
-                        .color(theme.text_secondary()),
-                );
-            });
+                    t("No items scanned yet.")
+                },
+                false,
+            );
         } else {
             for item in &state.items {
-                let mut is_checked = state.selected_ids.contains(&item.id);
-                let path_str = item
+                let mut checked = state.selected_ids.contains(&item.id);
+                let path = item
                     .path
                     .as_ref()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|| item.id.clone());
-
-                egui::Frame::NONE
-                    .fill(theme.card_bg())
-                    .stroke(theme.card_border())
-                    .corner_radius(theme.corner_radius_sm())
-                    .inner_margin(8.0)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if ui.checkbox(&mut is_checked, "").changed() {
-                                AUTHORIZATION_MANAGER.bump_generation("clean");
-                                if is_checked {
-                                    state.selected_ids.insert(item.id.clone());
-                                } else {
-                                    state.selected_ids.remove(&item.id);
-                                }
+                    .map(|path| path.to_string_lossy().to_string())
+                    .unwrap_or_else(|| item.label.clone());
+                row_frame(theme, 9).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut checked, "").changed() {
+                            if checked {
+                                state.selected_ids.insert(item.id.clone());
+                            } else {
+                                state.selected_ids.remove(&item.id);
                             }
-
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(&item.label).strong().size(12.5));
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(human_bytes(item.estimated_bytes))
-                                                    .color(theme.accent())
-                                                    .strong(),
-                                            );
-                                        },
-                                    );
-                                });
-
+                        }
+                        icon(ui, Icon::Clean, risk_color(theme, item), 16.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(&path_str)
-                                        .size(10.5)
+                                    RichText::new(category_title(&item.category, language))
+                                        .size(9.5)
                                         .color(theme.text_secondary()),
                                 );
+                                ui.label(RichText::new(&item.label).strong().size(12.5));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        trailing_label(
+                                            ui,
+                                            RichText::new(human_bytes(item.estimated_bytes))
+                                                .color(theme.accent())
+                                                .strong(),
+                                        );
+                                    },
+                                );
                             });
+                            ui.label(RichText::new(path).size(10.5).color(theme.text_secondary()));
                         });
                     });
+                });
                 ui.add_space(4.0);
             }
         }
     });
 
     action
+}
+
+fn category_title(
+    category: &macmaid_core::models::CleanupCategory,
+    language: Language,
+) -> &'static str {
+    translate(
+        match category {
+            macmaid_core::models::CleanupCategory::UserCaches => "User caches",
+            macmaid_core::models::CleanupCategory::BrowserCaches => "Browser caches",
+            macmaid_core::models::CleanupCategory::AppCaches => "Application caches",
+            macmaid_core::models::CleanupCategory::Logs => "Logs & diagnostics",
+            macmaid_core::models::CleanupCategory::Developer => "Developer tools",
+            macmaid_core::models::CleanupCategory::PackageManagers => "Package-manager caches",
+            macmaid_core::models::CleanupCategory::Temporary => "Temporary files",
+            macmaid_core::models::CleanupCategory::Trash => "Trash",
+            macmaid_core::models::CleanupCategory::Installers => "Installer files",
+        },
+        language,
+    )
+}
+
+fn risk_color(theme: &ThemeMode, item: &CleanupItem) -> eframe::egui::Color32 {
+    match item.risk {
+        macmaid_core::models::RiskLevel::Safe => theme.success(),
+        macmaid_core::models::RiskLevel::Moderate => theme.warning(),
+        _ => theme.danger(),
+    }
 }

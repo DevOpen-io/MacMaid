@@ -215,50 +215,63 @@ pub fn human_bytes(value: u64) -> String {
 }
 
 pub fn size_of(path: &Path, cancellation: Option<&CancellationToken>) -> u64 {
-    if let Some(token) = cancellation {
-        if token.is_cancelled() {
-            return 0;
-        }
-    }
+    use std::collections::HashSet;
+    use std::os::unix::fs::MetadataExt;
 
-    if !path.exists() && std::fs::symlink_metadata(path).is_err() {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return 0;
+    }
+    let Ok(root_meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if root_meta.file_type().is_symlink() {
+        return 0;
+    }
+    if root_meta.is_file() {
+        return allocated_or_len(&root_meta);
+    }
+    if !root_meta.is_dir() {
         return 0;
     }
 
-    // Match exact macOS du -sk measurement for accurate APFS accounting
-    let path_str = path.to_string_lossy();
-    let res = run_command(
-        "/usr/bin/du",
-        &["-sk", &path_str],
-        Duration::from_secs(120),
-        cancellation,
-    );
-    if res.succeeded() {
-        if let Some(first_word) = res.stdout.split_whitespace().next() {
-            if let Ok(kb) = first_word.parse::<u64>() {
-                return kb * 1024;
-            }
-        }
-    }
-
-    // Fallback recursive stat
-    let mut total: u64 = 0;
+    let mut total = 0u64;
+    let mut seen_files = HashSet::new();
     for entry in walkdir::WalkDir::new(path)
+        .follow_links(false)
         .into_iter()
-        .filter_map(|e| e.ok())
+        .filter_map(Result::ok)
     {
-        if let Some(token) = cancellation {
-            if token.is_cancelled() {
-                break;
-            }
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            break;
         }
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
-                total += meta.len();
-            }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
         }
+        if !seen_files.insert((meta.dev(), meta.ino())) {
+            continue;
+        }
+        total = total.saturating_add(allocated_or_len(&meta));
     }
     total
+}
+
+pub(crate) fn allocated_or_len(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    allocated_or_length(meta.blocks(), meta.len())
+}
+
+/// Allocated bytes for a block count and a length, so an opened `Metadata` and a descriptor's
+/// `stat` describe storage the same way.
+pub(crate) fn allocated_or_length(blocks: u64, len: u64) -> u64 {
+    let allocated = blocks.saturating_mul(512);
+    if allocated > 0 {
+        allocated
+    } else {
+        len
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::models::{CleanupItem, OperationResult};
@@ -98,6 +98,8 @@ pub struct OperationRecord {
     pub estimated_reclaimed_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reclaim_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub freed: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -129,8 +131,12 @@ impl Default for AuditLogger {
 impl AuditLogger {
     pub fn ensure_audit_safe(&self) -> Result<(), PathSafetyError> {
         let uid = unsafe { libc::getuid() };
+        PathSafety::reject_symlink_ancestors(&self.log_dir)?;
         if !self.log_dir.exists() {
-            fs::create_dir_all(&self.log_dir)
+            fs::create_dir(&self.log_dir)
+                .map_err(|_| PathSafetyError::TargetUnavailable(self.log_dir.clone()))?;
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.log_dir, fs::Permissions::from_mode(0o700))
                 .map_err(|_| PathSafetyError::TargetUnavailable(self.log_dir.clone()))?;
         }
 
@@ -179,6 +185,7 @@ impl AuditLogger {
             processed_estimated_bytes,
             estimated_reclaimed_bytes,
             reclaim_status: reclaim_status.map(String::from),
+            details: None,
             freed: None,
             failed: None,
             skipped: None,
@@ -190,13 +197,50 @@ impl AuditLogger {
         self.append_record(&record)
     }
 
-    pub fn log_summary(&self, result: &OperationResult, operation_id: &str) -> io::Result<()> {
+    pub fn log_restore(
+        &self,
+        operation_id: &str,
+        trash_path: &Path,
+        restored_path: &Path,
+    ) -> io::Result<()> {
+        self.ensure_audit_safe()
+            .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error.to_string()))?;
+        let record = OperationRecord {
+            timestamp: Utc::now().to_rfc3339(),
+            operation_id: operation_id.to_string(),
+            event_type: Some("restore".into()),
+            category: Some("Trash recovery".into()),
+            label: Some("Restored from Trash".into()),
+            path: Some(restored_path.to_string_lossy().to_string()),
+            status: "success".into(),
+            error: None,
+            trash_path: Some(trash_path.to_string_lossy().to_string()),
+            processed_estimated_bytes: 0,
+            estimated_reclaimed_bytes: 0,
+            reclaim_status: Some("restored".into()),
+            details: None,
+            freed: None,
+            failed: None,
+            skipped: None,
+            scanned_estimated_bytes: None,
+            trash_moved_estimated_bytes: None,
+            observed_free_bytes_delta: None,
+        };
+        self.append_record(&record)
+    }
+
+    pub fn log_summary(
+        &self,
+        title: &str,
+        result: &OperationResult,
+        operation_id: &str,
+    ) -> io::Result<()> {
         let record = OperationRecord {
             timestamp: Utc::now().to_rfc3339(),
             operation_id: operation_id.to_string(),
             event_type: Some("operation_summary".into()),
             category: None,
-            label: None,
+            label: Some(title.to_string()),
             path: None,
             status: if result.failed > 0 {
                 "completed_with_errors".into()
@@ -208,6 +252,11 @@ impl AuditLogger {
             processed_estimated_bytes: result.processed_estimated_bytes,
             estimated_reclaimed_bytes: result.freed,
             reclaim_status: None,
+            details: if result.details.is_empty() {
+                None
+            } else {
+                Some(result.details.clone())
+            },
             freed: Some(result.freed),
             failed: Some(result.failed),
             skipped: Some(result.skipped),
@@ -220,9 +269,13 @@ impl AuditLogger {
     }
 
     fn append_record(&self, record: &OperationRecord) -> io::Result<()> {
+        self.ensure_audit_safe()
+            .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error.to_string()))?;
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&self.log_file)?;
         let json = serde_json::to_string(record)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;

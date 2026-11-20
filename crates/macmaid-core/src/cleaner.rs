@@ -10,7 +10,9 @@ use crate::models::{
     ActionType, CleanupAction, CleanupCategory, CleanupItem, OperationResult, RiskLevel,
 };
 use crate::reporting::{AuditLogger, FreeSpaceProbe};
-use crate::safety::{dirs_home, manual_cache_allowed, PathSafety, PathSafetyError};
+use crate::safety::{
+    dirs_home, manual_cache_allowed, require_utf8_trash_target, PathSafety, PathSafetyError,
+};
 use crate::system::{human_bytes, process_running, run_command, size_of};
 
 #[derive(Default)]
@@ -119,10 +121,7 @@ impl Cleaner {
                     let reclaim_status = if item.action.kind == ActionType::MoveToTrash {
                         result.trash_moved_estimated_bytes += item.estimated_bytes;
                         "moved_to_trash_not_reclaimed"
-                    } else if matches!(
-                        item.action.kind,
-                        ActionType::Command | ActionType::CommandWithCacheFallback
-                    ) {
+                    } else if item.action.kind == ActionType::Command {
                         if item.path.is_some() && before > 0 && after >= before {
                             result.failed += 1;
                             let msg = format!(
@@ -153,6 +152,26 @@ impl Cleaner {
                         }
                     } else {
                         reclaimed = before.saturating_sub(after);
+                        if before > 0 && after >= before {
+                            result.failed += 1;
+                            let msg = format!(
+                                "cleanup returned success but {} remains in path",
+                                human_bytes(after)
+                            );
+                            result.details.push(format!("{}: {msg}", item.label));
+                            let _ = self.logger.log_item(
+                                item,
+                                "failed",
+                                Some(&msg),
+                                &operation_id,
+                                None,
+                                0,
+                                0,
+                                None,
+                            );
+                            progress(index, items.len(), item, "failed");
+                            continue;
+                        }
                         result.freed += reclaimed;
                         "estimated_from_target_size"
                     };
@@ -191,7 +210,9 @@ impl Cleaner {
         result.observed_free_bytes_delta = delta;
         result.measurement_notes = notes;
 
-        let _ = self.logger.log_summary(&result, &operation_id);
+        let _ = self
+            .logger
+            .log_summary("Cleanup operation", &result, &operation_id);
         Ok(result)
     }
 
@@ -219,6 +240,7 @@ impl Cleaner {
         item: &CleanupItem,
         allow_manual_fallback: bool,
     ) -> Result<Option<PathBuf>, String> {
+        require_normal_user()?;
         match item.action.kind {
             ActionType::RemovePath => {
                 let path = item.path.as_ref().ok_or("missing path")?;
@@ -235,7 +257,7 @@ impl Cleaner {
                 let dest = self.move_to_trash(path).map_err(|e| e.to_string())?;
                 Ok(Some(dest))
             }
-            ActionType::Command | ActionType::CommandWithCacheFallback => {
+            ActionType::Command => {
                 let exec = item
                     .action
                     .executable
@@ -295,7 +317,17 @@ impl Cleaner {
             Ok(())
         };
         authorize().map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+        // A policy rule can protect only a nested descendant of a directory target, so the whole
+        // tree is checked before the recursive removal starts. A file target has no descendants
+        // and the check returns without walking it.
+        self.require_no_protected_descendant(raw)?;
         remove_validated_path(raw, authorize)
+    }
+
+    fn require_no_protected_descendant(&self, root: &Path) -> io::Result<()> {
+        self.config
+            .require_no_protected_descendant(root)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))
     }
 
     pub fn remove_children(&self, raw: &Path) -> io::Result<()> {
@@ -312,21 +344,7 @@ impl Cleaner {
             return Ok(());
         }
 
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let child = entry.path();
-                let authorize = || -> Result<(), PathSafetyError> {
-                    self.safety.validate_deletion_path(&child)?;
-                    self.config.require_unprotected(&child)?;
-                    Ok(())
-                };
-                if authorize().is_ok() {
-                    let _ = remove_validated_path(&child, authorize);
-                }
-            }
-        }
-
-        Ok(())
+        self.remove_children_from_root(&self.safety, &root)
     }
 
     fn remove_manual_children(&self, raw: &Path) -> io::Result<()> {
@@ -339,21 +357,40 @@ impl Cleaner {
             .require_unprotected(&root)
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
 
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let child = entry.path();
-                let authorize = || -> Result<(), PathSafetyError> {
-                    custom_safety.validate_deletion_path(&child)?;
-                    self.config.require_unprotected(&child)?;
-                    Ok(())
-                };
-                if authorize().is_ok() {
-                    let _ = remove_validated_path(&child, authorize);
-                }
+        self.remove_children_from_root(&custom_safety, &root)
+    }
+
+    fn remove_children_from_root(&self, safety: &PathSafety, root: &Path) -> io::Result<()> {
+        // Fail before the first removal when a live rule protects any descendant. Per-child
+        // checks alone miss a glob that matches only a nested path, and deleting the direct child
+        // would then remove the protected data inside it.
+        self.require_no_protected_descendant(root)?;
+        let entries = std::fs::read_dir(root)?;
+        let mut failures = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let child = entry.path();
+            let authorize = || -> Result<(), PathSafetyError> {
+                safety.validate_deletion_path(&child)?;
+                self.config.require_unprotected(&child)?;
+                Ok(())
+            };
+            if authorize().is_err() {
+                continue;
+            }
+            if let Err(error) = remove_validated_path(&child, authorize) {
+                failures.push(format!("{}: {error}", child.display()));
             }
         }
-
-        Ok(())
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "{} cache item(s) could not be removed: {}",
+                failures.len(),
+                failures.join("; ")
+            )))
+        }
     }
 
     fn move_to_trash(&self, raw: &Path) -> io::Result<PathBuf> {
@@ -377,18 +414,17 @@ impl Cleaner {
 
         authorize().map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
 
-        let home = dirs_home()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "home unavailable"))?;
-        let trash = home.join(".Trash");
-        if !trash.exists() {
-            std::fs::create_dir_all(&trash)?;
-        }
-
+        let _trash = user_trash_directory()?;
         let destination = unique_trash_destination(raw)?;
         move_to_trash_exclusive(raw, &destination, authorize)?;
         Ok(destination)
     }
 
+    /// Move one reviewed path to the Trash and record it.
+    ///
+    /// This is the core Trash boundary for a native path, so it refuses a path the audit record
+    /// cannot carry exactly before it authorizes anything or moves anything: a non-UTF-8 name would
+    /// be stored lossily and could not be restored to its own name.
     pub fn move_reviewed_item_to_trash<V>(
         &self,
         raw: &Path,
@@ -398,12 +434,8 @@ impl Cleaner {
     where
         V: Fn(&Path) -> Result<PathBuf, PathSafetyError>,
     {
-        let euid = unsafe { libc::geteuid() };
-        let uid = unsafe { libc::getuid() };
-        if euid == 0 || uid == 0 {
-            return Err("MacMaid must run as your normal user, never with sudo/root".into());
-        }
-
+        require_utf8_trash_target(raw)?;
+        require_normal_user()?;
         self.logger.ensure_audit_safe().map_err(|e| e.to_string())?;
 
         let authorize = || -> Result<(), PathSafetyError> {
@@ -419,13 +451,7 @@ impl Cleaner {
         };
 
         authorize().map_err(|e| e.to_string())?;
-
-        let home = dirs_home().ok_or("home unavailable")?;
-        let trash = home.join(".Trash");
-        if !trash.exists() {
-            std::fs::create_dir_all(&trash).map_err(|e| e.to_string())?;
-        }
-
+        let _trash = user_trash_directory().map_err(|error| error.to_string())?;
         let destination = unique_trash_destination(raw).map_err(|e| e.to_string())?;
         move_to_trash_exclusive(raw, &destination, authorize).map_err(|e| e.to_string())?;
 
@@ -493,4 +519,37 @@ impl Cleaner {
 
         Ok(())
     }
+}
+
+pub fn require_normal_user() -> Result<(), String> {
+    let euid = unsafe { libc::geteuid() };
+    let uid = unsafe { libc::getuid() };
+    if euid == 0 || uid == 0 {
+        Err("MacMaid must run as your normal user, never with sudo/root".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn user_trash_directory() -> io::Result<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let home =
+        dirs_home().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "home unavailable"))?;
+    let trash = home.join(".Trash");
+    if !trash.exists() {
+        std::fs::create_dir(&trash)?;
+        std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let meta = std::fs::symlink_metadata(&trash)?;
+    let uid = unsafe { libc::getuid() };
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "~/.Trash must be a user-owned real directory",
+        ));
+    }
+    PathSafety::reject_symlink_ancestors(&trash)
+        .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error.to_string()))?;
+    Ok(trash)
 }

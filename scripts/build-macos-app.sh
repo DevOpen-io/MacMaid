@@ -12,7 +12,6 @@ cd "$ROOT"
 
 MACOS_DEPLOYMENT_TARGET=${MACOS_DEPLOYMENT_TARGET:-13.0}
 APP_NAME=${APP_NAME:-MacMaid}
-BIN_NAME=${BIN_NAME:-macmaid}
 VERSION=${VERSION:-$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)}
 
 BUILD_DIR=${BUILD_DIR:-$ROOT/build/macos-app}
@@ -22,33 +21,23 @@ APP_RESOURCES=$APP_ROOT/Contents/Resources
 LOGO_PNG=$ROOT/assets/MacMaid-Logo.png
 ICONSET=$BUILD_DIR/MacMaid.iconset
 ICON_FILE=MacMaid.icns
-CLI_DIR=$BUILD_DIR/cli
 
-info "Building MacMaid Rust release workspace ($VERSION)..."
-cargo build --release --workspace
+info "Building MacMaid desktop application ($VERSION)..."
+cargo build --release -p macmaid-gui
 
-CLI_SRC="$ROOT/target/release/macmaid"
 GUI_SRC="$ROOT/target/release/macmaid-gui"
-
-[ -f "$CLI_SRC" ] || fail "Rust CLI binary not found at $CLI_SRC"
 [ -f "$GUI_SRC" ] || fail "Rust GUI binary not found at $GUI_SRC"
 
-rm -rf "$APP_ROOT" "$CLI_DIR"
-mkdir -p "$BUILD_DIR" "$APP_MACOS" "$APP_RESOURCES" "$CLI_DIR"
+rm -rf "$APP_ROOT" "$BUILD_DIR/cli"
+mkdir -p "$APP_MACOS" "$APP_RESOURCES"
 
-# Stage standalone CLI binary
-cp "$CLI_SRC" "$CLI_DIR/$BIN_NAME"
-chmod 755 "$CLI_DIR/$BIN_NAME"
-
-# Stage native pure Rust desktop application
-info "Staging native pure Rust macOS desktop interface..."
+info "Staging native Rust macOS desktop application..."
 cp "$GUI_SRC" "$APP_MACOS/$APP_NAME"
 chmod 755 "$APP_MACOS/$APP_NAME"
 if command -v strip >/dev/null 2>&1; then
   strip "$APP_MACOS/$APP_NAME" || true
 fi
 
-# Generate application icon
 if [ -f "$LOGO_PNG" ]; then
   cp "$LOGO_PNG" "$APP_RESOURCES/MacMaid-Logo.png"
   if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
@@ -69,7 +58,6 @@ if [ -f "$LOGO_PNG" ]; then
   fi
 fi
 
-# Write Info.plist
 cat > "$APP_ROOT/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -83,13 +71,17 @@ cat > "$APP_ROOT/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>$ICON_FILE</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
-  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+  <key>LSMinimumSystemVersion</key><string>${MACOS_DEPLOYMENT_TARGET}</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSDesktopFolderUsageDescription</key><string>MacMaid scans Desktop only for the cleanup categories you review.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>MacMaid scans Documents only for duplicate and large-file review.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>MacMaid scans Downloads for installers, incomplete downloads and duplicate review.</string>
 </dict>
 </plist>
 PLIST
 
-# Ad-hoc codesign
 if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - "$APP_ROOT" >/dev/null 2>&1 || info "Ad-hoc codesign failed; continuing."
 fi

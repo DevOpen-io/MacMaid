@@ -217,35 +217,64 @@ impl DeveloperStorageCenter {
         if path == home || !path.starts_with(&home) {
             return Err(crate::safety::PathSafetyError::OutsideCleanupRoots(path));
         }
+        crate::safety::PathSafety::default().validate_deletion_path(&path)?;
         crate::safety::PathSafety::reject_symlink_ancestors(&path)?;
         Ok(path)
     }
 
-    pub fn clean_section(section: &DeveloperSection, cleaner: &Cleaner) -> Result<u64, String> {
-        if let Some(path_str) = &section.path {
-            let path = PathBuf::from(path_str);
-            let before = size_of(&path, None);
-            match section.action_type.as_str() {
-                "delete_children" => {
-                    cleaner.remove_children(&path).map_err(|e| e.to_string())?;
-                    let after = size_of(&path, None);
-                    Ok(before.saturating_sub(after))
-                }
-                "trash" => {
-                    let _ = cleaner.move_reviewed_item_to_trash(
-                        &path,
-                        Self::validate_developer_path,
-                        Some(before),
-                    )?;
-                    Ok(before)
-                }
-                _ => Err(format!(
-                    "Action type {} is not directly cleanable",
-                    section.action_type
-                )),
-            }
-        } else {
-            Err("No path associated with this section".into())
+    pub fn reviewed_item(section: &DeveloperSection) -> Result<crate::models::CleanupItem, String> {
+        let path_str = section
+            .path
+            .as_ref()
+            .ok_or_else(|| "No path associated with this section".to_string())?;
+        let path = Self::validate_developer_path(Path::new(path_str))
+            .map_err(|error| error.to_string())?;
+
+        // A section is only executable if it is still the exact, currently discovered
+        // cache belonging to the owning tool. This prevents a stale or forged section
+        // from turning an arbitrary home directory into a recursive cleanup target.
+        let current = Self::scan_storage(None)
+            .into_iter()
+            .find(|candidate| {
+                candidate.name == section.name
+                    && candidate.path.as_deref() == Some(path_str)
+                    && candidate.action_type == section.action_type
+            })
+            .ok_or_else(|| "Developer cache changed or is no longer recognized".to_string())?;
+        if !current.cleanable || current.bytes == 0 {
+            return Err("Developer cache is not cleanable".into());
         }
+        let action = match current.action_type.as_str() {
+            "delete_children" => crate::models::CleanupAction::remove_children(),
+            "trash" => crate::models::CleanupAction::move_to_trash(),
+            _ => {
+                return Err(format!(
+                    "Action type {} is not directly cleanable",
+                    current.action_type
+                ))
+            }
+        };
+        Ok(crate::models::CleanupItem::new(
+            crate::models::CleanupCategory::Developer,
+            current.name,
+            Some(path),
+            current.bytes,
+            crate::models::RiskLevel::Moderate,
+            current.description,
+            action,
+        ))
+    }
+
+    pub fn clean_section(section: &DeveloperSection, cleaner: &Cleaner) -> Result<u64, String> {
+        let item = Self::reviewed_item(section)?;
+        let result = cleaner.execute(&[item], true, false, |_, _, _, _| {})?;
+        if result.failed > 0 {
+            return Err(result
+                .details
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Developer cache cleanup failed".into()));
+        }
+        Ok(result.freed)
     }
 }

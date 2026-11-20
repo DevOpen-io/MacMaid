@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   test:
-    name: Tests & Verification
+    name: Desktop Verification
     runs-on: macos-14
     steps:
       - name: Checkout
@@ -38,6 +38,16 @@ jobs:
       - name: Run Workspace Tests
         run: cargo test --workspace
 
+      - name: Build Application Bundle
+        run: |
+          chmod +x scripts/build-macos-app.sh
+          ./scripts/build-macos-app.sh
+
+      - name: Verify Application Bundle
+        run: |
+          test -x build/macos-app/MacMaid.app/Contents/MacOS/MacMaid
+          test -f build/macos-app/MacMaid.app/Contents/Info.plist
+
   build-dmg:
     name: Build DMG (arm64)
     needs: test
@@ -51,21 +61,18 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build App Bundle & CLI
+      - name: Build App Bundle
         run: |
           chmod +x scripts/build-macos-app.sh scripts/create-dmg.sh
           ./scripts/build-macos-app.sh
 
-      - name: Build DMG & CLI Archive
+      - name: Build DMG
         run: |
-          VERSION=$(grep '^version = ' Cargo.toml | head -n 1 | cut -d '"' -f 2)
+          VERSION=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
           DMG="build/macos-app/MacMaid-$VERSION-$BUILD_ARCH.dmg"
-          CLI_TARBALL="build/macos-app/MacMaid-$VERSION-$BUILD_ARCH-cli.tar.gz"
           ./scripts/create-dmg.sh build/macos-app/MacMaid.app "$DMG"
           mkdir -p artifacts
-          tar -C build/macos-app/cli -czf "$CLI_TARBALL" macmaid
-          shasum -a 256 "$CLI_TARBALL" | awk '{print $1}' > "$CLI_TARBALL.sha256"
-          cp "$DMG" "$DMG.sha256" "$CLI_TARBALL" "$CLI_TARBALL.sha256" artifacts/
+          cp "$DMG" "$DMG.sha256" artifacts/
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
@@ -90,7 +97,7 @@ jobs:
       - name: Read project version
         id: version
         run: |
-          VERSION=$(grep '^version = ' Cargo.toml | head -n 1 | cut -d '"' -f 2)
+          VERSION=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
@@ -117,7 +124,7 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Generate itemized release notes
+      - name: Generate release notes
         env:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
@@ -142,7 +149,6 @@ jobs:
               echo "**Full Changelog**: https://github.com/$GITHUB_REPOSITORY/commits/$TAG"
             fi
           } > release-notes.md
-          cat release-notes.md
 
       - name: Publish release assets
         env:
@@ -157,7 +163,7 @@ jobs:
           fi
 
   update-homebrew-tap:
-    name: Update Homebrew tap
+    name: Update Homebrew cask
     needs: release
     runs-on: ubuntu-latest
     env:
@@ -166,7 +172,7 @@ jobs:
       VERSION: ${{ needs.release.outputs.version }}
       VERSION_TAG: ${{ needs.release.outputs.tag }}
     steps:
-      - name: Update tap formulae
+      - name: Update cask
         if: env.TAP_TOKEN != ''
         env:
           GH_TOKEN: ${{ github.token }}
@@ -174,19 +180,16 @@ jobs:
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPOSITORY}.git" tap
           BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/$VERSION_TAG"
           ARM_DMG="MacMaid-$VERSION-arm64.dmg"
-          ARM_CLI="MacMaid-$VERSION-arm64-cli.tar.gz"
           curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL "$BASE_URL/$ARM_DMG" -o "$ARM_DMG"
-          curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL "$BASE_URL/$ARM_CLI" -o "$ARM_CLI"
           ARM_DMG_SHA=$(sha256sum "$ARM_DMG" | awk '{print $1}')
-          ARM_CLI_SHA=$(sha256sum "$ARM_CLI" | awk '{print $1}')
-          mkdir -p tap/Casks tap/Formula
+          mkdir -p tap/Casks
           cat > tap/Casks/macmaid.rb <<RUBY
           cask "macmaid" do
             version "$VERSION"
             sha256 "$ARM_DMG_SHA"
             url "$BASE_URL/$ARM_DMG"
             name "MacMaid"
-            desc "Safe macOS cleanup, disk analysis and developer-tool maintenance"
+            desc "Safe macOS cleanup, disk analysis and application removal"
             homepage "https://github.com/${GITHUB_REPOSITORY}"
             depends_on arch: :arm64
             depends_on macos: ">= :ventura"
@@ -194,26 +197,9 @@ jobs:
             zap trash: ["~/.config/macmaid", "~/Library/Logs/MacMaid"]
           end
           RUBY
-          cat > tap/Formula/macmaid.rb <<RUBY
-          class Macmaid < Formula
-            version "$VERSION"
-            sha256 "$ARM_CLI_SHA"
-            url "$BASE_URL/$ARM_CLI"
-            desc "Safe macOS cleanup, disk analysis and developer-tool maintenance"
-            homepage "https://github.com/${GITHUB_REPOSITORY}"
-            depends_on arch: :arm64
-            depends_on macos: ">= :ventura"
-            def install
-              libexec.install Dir["*"]
-              bin.install_symlink libexec/"macmaid"
-            end
-            test do
-              assert_match version.to_s, shell_output("#{bin}/macmaid --version")
-            end
-          end
-          RUBY
           git -C tap config user.name "github-actions[bot]"
           git -C tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git -C tap add Casks/macmaid.rb Formula/macmaid.rb
+          git -C tap rm --ignore-unmatch Formula/macmaid.rb >/dev/null 2>&1 || true
+          git -C tap add Casks/macmaid.rb
           git -C tap diff --cached --quiet || git -C tap commit -m "Update MacMaid to $VERSION_TAG"
           git -C tap push origin HEAD:main

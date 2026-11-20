@@ -1,18 +1,57 @@
+use crate::scan_progress::ActiveScan;
 use crate::theme::ThemeMode;
-use crate::treemap_layout::{compute_treemap_layout, TreemapCategory, TreemapRect};
+use crate::treemap_cache::{TreemapListing, TreemapSessionCache};
+use crate::treemap_layout::{
+    compute_treemap_layout, TreemapCategory, TreemapRect, TREEMAP_MAX_RECTANGLES,
+};
+use crate::views::widgets::{action_button, card_frame, scan_progress_indicator, trailing_label};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use macmaid_core::analyzer::AnalyzerNode;
+use macmaid_core::analyzer::{DirectoryEntry, EntryMeasurement, MeasurementState};
+use macmaid_core::i18n::{translate, Language};
 use macmaid_core::system::{human_bytes, run_command};
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+/// Which kind of directory change the canvas is asked to make.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreemapListingPolicy {
+    /// Ordinary navigation: reuse the listing this session already walked for the directory.
+    ReuseSession,
+    /// An explicit request: walk the directory again, so a manual refresh can never be served
+    /// from the cache.
+    RefreshFromDisk,
+}
+
+/// What the caller must do after the canvas was pointed at a directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum TreemapScanDecision {
+    /// The canvas shows a listing this session had already walked; nothing needs to be scanned.
+    Reused,
+    /// The canvas is waiting for a walk of the directory it now shows.
+    ScanRequired,
+}
 
 pub struct TreemapViewState {
     pub current_path: PathBuf,
     pub breadcrumbs: Vec<PathBuf>,
-    pub items: Vec<AnalyzerNode>,
+    /// The listing the canvas draws. It is shared with the session cache, so showing a directory
+    /// this session already walked costs a pointer copy instead of a copy of its nodes.
+    pub items: TreemapListing,
     pub is_scanning: bool,
     pub hovered_item: Option<TreemapRect>,
-    pub scan_progress_msg: String,
+    /// The entry a click deliberately selected.
+    ///
+    /// The action card acts on this item and on nothing else: a hover ends the moment the pointer
+    /// moves towards the card, so an action bound to it would disappear before it could be
+    /// reached. Hovering stays a preview.
+    pub pinned_item: Option<TreemapRect>,
+    pub has_scanned: bool,
+    /// Set when a completed operation or restore dropped the listing while the canvas was off
+    /// screen. The directory has to be walked again the next time the canvas is shown, because the
+    /// canvas no longer has anything trustworthy to draw.
+    pub pending_refresh: bool,
 }
 
 impl Default for TreemapViewState {
@@ -21,30 +60,358 @@ impl Default for TreemapViewState {
         Self {
             current_path: home.clone(),
             breadcrumbs: vec![home],
-            items: Vec::new(),
+            items: TreemapListing::default(),
             is_scanning: false,
             hovered_item: None,
-            scan_progress_msg: "Ready to scan".into(),
+            pinned_item: None,
+            has_scanned: false,
+            pending_refresh: false,
         }
     }
 }
 
+impl TreemapViewState {
+    /// Point the canvas at `path` and decide whether the caller must walk it.
+    ///
+    /// Changing directory drops the listing that belonged to the previous one — the hovered and
+    /// the selected items belonged to it too — so a walk of the new directory can never be served
+    /// under the previous breadcrumb, and a walk that fails leaves an empty canvas rather than the
+    /// previous directory's data. Refreshing the directory that is already shown keeps its listing
+    /// on screen while the walk runs.
+    ///
+    /// Pointing the canvas at a directory settles any entry-time refresh: the caller decided what
+    /// the canvas shows, so a later entry has nothing left to resume.
+    pub fn open_directory(
+        &mut self,
+        cache: &mut TreemapSessionCache,
+        path: PathBuf,
+        policy: TreemapListingPolicy,
+    ) -> TreemapScanDecision {
+        self.pending_refresh = false;
+        self.focus(path.clone());
+        if policy == TreemapListingPolicy::ReuseSession {
+            if let Some(listing) = cache.get(&path) {
+                self.show_listing(listing);
+                return TreemapScanDecision::Reused;
+            }
+        }
+        TreemapScanDecision::ScanRequired
+    }
+
+    /// Adopt a finished walk of `path`.
+    ///
+    /// A walk of a directory the canvas no longer shows is never painted: the breadcrumb the user
+    /// reads must match the data under it.
+    pub fn adopt_listing(&mut self, path: &Path, listing: TreemapListing) -> bool {
+        if path != self.current_path.as_path() {
+            return false;
+        }
+        self.show_listing(listing);
+        true
+    }
+
+    /// Adopt the immediate listing of `path` before its directory sizes are measured.
+    ///
+    /// This is the same one-level listing a finished walk produces, with directories still
+    /// `Pending`. It is painted at once so navigation and inspection never wait for the whole
+    /// subtree, and it is not retained by the cache: the finished measurement replaces it.
+    pub fn adopt_progress_listing(&mut self, path: &Path, listing: TreemapListing) -> bool {
+        if path != self.current_path.as_path() {
+            return false;
+        }
+        self.show_listing(listing);
+        true
+    }
+
+    /// Apply the rows a measurement published for `path`.
+    ///
+    /// Rows are matched by their exact path, never by position, because the listing is re-ranked as
+    /// sizes land. The selection is deliberately kept: it names an entry path, and that entry only
+    /// moves. Updates for a directory the canvas no longer shows are dropped.
+    pub fn apply_measurements(&mut self, path: &Path, updates: &[EntryMeasurement]) -> bool {
+        if path != self.current_path.as_path() {
+            return false;
+        }
+        self.items.apply_measurements(updates)
+    }
+
+    /// Re-rank the listing after a batch of measurements. Sorting once per batch keeps a walk of a
+    /// wide directory from re-sorting the canvas after every row.
+    pub fn sort_listing(&mut self) {
+        self.items.sort_for_display();
+    }
+
+    /// Settle the canvas after the walk that was measuring it ended in an error.
+    ///
+    /// Pending rows become unavailable, so the header stops calling the total a subtotal and no
+    /// row keeps saying it is still being measured after the walk has stopped. The listing is
+    /// marked failed either way, so a canvas that had nothing left pending still reports a partial
+    /// total instead of painting the disproved rows as the folder's exact size.
+    pub fn settle_failure(&mut self) {
+        self.items.settle_failure();
+    }
+
+    /// Drop what the canvas shows after an operation or a restore completed.
+    ///
+    /// The cache drops its own copy, but the canvas also holds the shown listing in its own
+    /// `Arc`, so it has to drop that separately: leaving it on screen would paint pre-operation
+    /// data under a breadcrumb that no longer describes it. The hovered item and the selection
+    /// belonged to that listing and go with it.
+    ///
+    /// A canvas that had a listing on screen, or a walk in flight, is marked for a walk the next
+    /// time it is shown, so returning to the tab does not end at an empty canvas. A canvas that
+    /// was never used is left alone: first entering the tab must not walk the disk because some
+    /// other tab changed something.
+    pub fn invalidate(&mut self) {
+        let in_use = self.has_scanned || self.is_scanning;
+        self.items = TreemapListing::default();
+        self.hovered_item = None;
+        self.pinned_item = None;
+        self.has_scanned = false;
+        self.pending_refresh |= in_use;
+    }
+
+    /// The directory to walk again when the canvas is next shown, if an invalidation happened
+    /// while it was off screen.
+    ///
+    /// Taking the request clears it, so a caller that asks on every frame starts one walk rather
+    /// than one per frame. A canvas that is already walking keeps the request: the walk in flight
+    /// decides the listing, and the request survives if that walk turns out to predate the
+    /// operation.
+    pub fn take_entry_refresh(&mut self) -> Option<PathBuf> {
+        if !self.pending_refresh {
+            return None;
+        }
+        self.pending_refresh = false;
+        Some(self.current_path.clone())
+    }
+
+    fn show_listing(&mut self, listing: TreemapListing) {
+        self.items = listing;
+        self.has_scanned = true;
+        self.hovered_item = None;
+        self.pinned_item = None;
+        self.pending_refresh = false;
+    }
+
+    /// Address `path` and keep the breadcrumbs as the prefix that leads to it.
+    fn focus(&mut self, path: PathBuf) {
+        if self.current_path != path {
+            self.items = TreemapListing::default();
+            self.has_scanned = false;
+        }
+        self.hovered_item = None;
+        self.pinned_item = None;
+        match self.breadcrumbs.iter().position(|crumb| *crumb == path) {
+            Some(index) => self.breadcrumbs.truncate(index + 1),
+            None => self.breadcrumbs.push(path.clone()),
+        }
+        self.current_path = path;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TreemapAction {
     None,
+    /// Show a directory the session may already have walked, without scanning it again.
+    Navigate(PathBuf),
+    /// Walk the directory again even when the session has a listing for it.
     TriggerScan(PathBuf),
-    StageTrash(PathBuf, u64),
+    StageTrash(PathBuf),
+}
+
+/// True when some entries cannot be drawn: a zero-byte entry has no proportional area, and a
+/// directory wider than the rectangle budget keeps only its aggregate on the canvas.
+fn needs_fallback_list(items: &[DirectoryEntry]) -> bool {
+    items.len() > TREEMAP_MAX_RECTANGLES || items.iter().any(|item| item.bytes == 0)
+}
+
+/// Space the card under the canvas owns: the tallest shape it takes — a pinned entry, whose name,
+/// details, path and action row are each on their own line — plus the gap above it. A card that
+/// claims more than this leaves the compact fallback list below it without room to draw.
+const TREEMAP_CARD_RESERVE: f32 = 126.0;
+
+/// The most a tile label paints: a name line and a size line, both inside the tile's own
+/// rectangle.
+const TILE_LABEL_FONT_SIZE: f32 = 10.0;
+/// Space between a tile's left edge and its label, on both sides.
+const TILE_LABEL_SIDE_INSET: f32 = 6.0;
+/// Space above a tile's label, and the least that must stay free below it.
+const TILE_LABEL_TOP_INSET: f32 = 5.0;
+const TILE_LABEL_BOTTOM_INSET: f32 = 2.0;
+/// The smallest tile that paints a label: narrower than this a name cannot be said at all, and
+/// shorter than this not even one line fits.
+const TILE_LABEL_MIN_WIDTH: f32 = 54.0;
+const TILE_LABEL_MIN_HEIGHT: f32 = 16.0;
+
+/// The size a folder's label carries.
+///
+/// The three unfinished states stay visibly distinct. A pending folder names the work still in
+/// progress, a partial one shows the lower bound it has plus the marker that says so, and an
+/// unavailable one never claims a number a walk did not produce.
+fn folder_size_label(bytes: u64, state: MeasurementState, language: Language) -> String {
+    match state {
+        MeasurementState::Complete => human_bytes(bytes),
+        MeasurementState::Pending => translate("Measuring…", language).to_string(),
+        MeasurementState::Partial if bytes == 0 => translate("Not measured", language).to_string(),
+        MeasurementState::Partial => format!(
+            "{} · {}",
+            human_bytes(bytes),
+            translate("Partial total", language)
+        ),
+        MeasurementState::Unavailable => translate("Not measured", language).to_string(),
+    }
+}
+
+/// The line a tile paints under an entry's name.
+///
+/// A tile is a few dozen points wide, so the unmeasured marker here is the single short word the
+/// catalogue gives it rather than the sentence the hover card has room for. Both lines are fitted
+/// to the tile before they are painted, so the shorter marker is a legibility choice, not the
+/// safety net that keeps the label inside the rectangle — that is the distinction between the two
+/// variants below.
+enum TileSizeLine {
+    /// A complete measurement, whose number is the whole size of the entry.
+    Measured(String),
+    /// An incomplete measurement, whose marker must never be separated from its number.
+    Partial(String),
+}
+
+impl TileSizeLine {
+    /// The text this line may paint in a tile `max_width` points wide, if it may paint at all.
+    ///
+    /// A complete measurement is shortened like every other label. The number of an incomplete
+    /// measurement is only painted when its marker fits beside it: a shortened `500.0 Med…` would
+    /// report part of a walk as if it were the folder's whole size, so the line is dropped instead.
+    fn fitted(&self, max_width: f32, measure: impl Fn(&str) -> Vec2) -> Option<String> {
+        match self {
+            Self::Measured(text) => Some(fitted_text(text, max_width, measure)),
+            Self::Partial(text) => {
+                if measure(text).x <= max_width {
+                    Some(text.clone())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+fn tile_size_line(bytes: u64, state: MeasurementState, language: Language) -> TileSizeLine {
+    match state {
+        MeasurementState::Complete => TileSizeLine::Measured(human_bytes(bytes)),
+        MeasurementState::Pending => {
+            TileSizeLine::Partial(translate("Measuring…", language).to_string())
+        }
+        MeasurementState::Partial if bytes == 0 => {
+            TileSizeLine::Partial(translate("Not measured", language).to_string())
+        }
+        MeasurementState::Partial => TileSizeLine::Partial(format!(
+            "{} · {}",
+            human_bytes(bytes),
+            translate("Partial", language)
+        )),
+        MeasurementState::Unavailable => {
+            TileSizeLine::Partial(translate("Not measured", language).to_string())
+        }
+    }
+}
+
+/// Shorten `text` with an ellipsis until `measure` reports it fits `max_width`.
+///
+/// The ellipsis is part of the measured text, so the fitted string — not the original one — is what
+/// fits. Width grows with every character kept, so the longest fitting prefix is found by halves
+/// instead of one measurement per character.
+fn fitted_text(text: &str, max_width: f32, measure: impl Fn(&str) -> Vec2) -> String {
+    if measure(text).x <= max_width {
+        return text.to_owned();
+    }
+    let characters = text.chars().collect::<Vec<_>>();
+    let mut fits = 0usize;
+    let mut too_wide = characters.len();
+    while fits < too_wide {
+        let middle = (fits + too_wide).div_ceil(2);
+        let mut candidate: String = characters[..middle].iter().collect();
+        candidate.push('…');
+        if measure(&candidate).x <= max_width {
+            fits = middle;
+        } else {
+            too_wide = middle - 1;
+        }
+    }
+    if fits == 0 {
+        // Not even one character plus the ellipsis fits: the tile is too narrow to say anything.
+        return String::new();
+    }
+    let mut fitted: String = characters[..fits].iter().collect();
+    fitted.push('…');
+    fitted
+}
+
+/// Paint an entry's name and size inside the entry's own rectangle.
+///
+/// A tile can be a few dozen points wide while a file name — and a localized size — is far wider,
+/// so both lines are fitted to the tile instead of being painted over the neighbouring one. The
+/// size line is dropped when the tile is too short for two lines or when an incomplete measurement
+/// cannot fit its marker beside its number, and the full name and size stay available in the card
+/// below the canvas.
+fn paint_tile_label(painter: &egui::Painter, rect: Rect, name: &str, size: &TileSizeLine) {
+    let max_width = rect.width() - TILE_LABEL_SIDE_INSET * 2.0;
+    let max_height = rect.height() - TILE_LABEL_TOP_INSET - TILE_LABEL_BOTTOM_INSET;
+    if max_width <= 0.0 || max_height <= 0.0 {
+        return;
+    }
+    let font = egui::FontId::proportional(TILE_LABEL_FONT_SIZE);
+    let measure = |text: &str| {
+        painter
+            .layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+    };
+    let fitted_name = fitted_text(name, max_width, measure);
+    let position = rect.min + Vec2::new(TILE_LABEL_SIDE_INSET, TILE_LABEL_TOP_INSET);
+    if let Some(fitted_size) = size.fitted(max_width, measure) {
+        let galley = painter.layout_no_wrap(
+            format!("{fitted_name}\n{fitted_size}"),
+            font.clone(),
+            Color32::WHITE,
+        );
+        if galley.size().y <= max_height {
+            painter.galley(position, galley, Color32::WHITE);
+            return;
+        }
+    }
+    let galley = painter.layout_no_wrap(fitted_name, font, Color32::WHITE);
+    if galley.size().y <= max_height {
+        painter.galley(position, galley, Color32::WHITE);
+    }
+}
+
+/// Entries the layout did not draw, in the listing's own measured-first order.
+///
+/// These stay reachable through the compact secondary list instead of being assigned an arbitrary
+/// byte weight just to earn a rectangle. A `TreemapListing` keeps its rows ranked for display, so
+/// this only filters them: a repaint never re-sorts the fallback, and a measured row never sits
+/// below an unfinished one with a larger subtotal.
+pub fn undrawn_entries<'a>(
+    items: &'a [DirectoryEntry],
+    drawn: &HashSet<PathBuf>,
+) -> Vec<&'a DirectoryEntry> {
+    items
+        .iter()
+        .filter(|item| !drawn.contains(&item.path))
+        .collect()
 }
 
 impl TreemapCategory {
-    pub fn color(&self) -> Color32 {
+    fn color(self) -> Color32 {
         match self {
-            Self::Folder => Color32::from_rgb(10, 132, 255), // Apple Blue
-            Self::Media => Color32::from_rgb(191, 90, 242),  // Purple
-            Self::Archive => Color32::from_rgb(255, 159, 10), // Orange
-            Self::Code => Color32::from_rgb(48, 209, 88),    // Green
-            Self::Document => Color32::from_rgb(100, 210, 255), // Cyan
-            Self::System => Color32::from_rgb(142, 142, 147), // Gray
-            Self::Other => Color32::from_rgb(172, 142, 104), // Brown
+            Self::Folder => Color32::from_rgb(10, 132, 255),
+            Self::Media => Color32::from_rgb(191, 90, 242),
+            Self::Archive => Color32::from_rgb(255, 159, 10),
+            Self::Code => Color32::from_rgb(48, 209, 88),
+            Self::Document => Color32::from_rgb(100, 210, 255),
+            Self::System => Color32::from_rgb(142, 142, 147),
+            Self::Other => Color32::from_rgb(172, 142, 104),
         }
     }
 }
@@ -53,251 +420,336 @@ pub fn render_treemap_view(
     ui: &mut egui::Ui,
     theme: &ThemeMode,
     state: &mut TreemapViewState,
+    progress: Option<&ActiveScan>,
+    language: Language,
 ) -> TreemapAction {
     let mut action = TreemapAction::None;
+    let t = |key| translate(key, language);
 
-    // Top Navigation & Breadcrumbs Bar
-    egui::Frame::NONE
-        .fill(theme.card_bg())
-        .stroke(theme.card_border())
-        .corner_radius(theme.corner_radius_md())
-        .inner_margin(8.0)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui
-                    .button(RichText::new("⚡ Scan Current").strong())
-                    .clicked()
-                {
-                    action = TreemapAction::TriggerScan(state.current_path.clone());
-                }
-
-                if ui.button("Scan Home").clicked() {
-                    let home =
-                        macmaid_core::safety::dirs_home().unwrap_or_else(|| PathBuf::from("."));
-                    state.current_path = home.clone();
-                    state.breadcrumbs = vec![home.clone()];
-                    action = TreemapAction::TriggerScan(home);
-                }
-
-                ui.separator();
-
-                // Breadcrumb Path Trail
-                ui.label(RichText::new("Path:").strong().color(theme.accent()));
-                let mut navigate_to: Option<usize> = None;
-                for (i, p) in state.breadcrumbs.iter().enumerate() {
-                    let name = p
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "/".to_string());
-                    let is_last = i == state.breadcrumbs.len() - 1;
-
-                    if is_last {
-                        ui.label(RichText::new(name).strong());
-                    } else if ui.link(name).clicked() {
-                        navigate_to = Some(i);
-                    }
-                    if !is_last {
-                        ui.label("›");
-                    }
-                }
-
-                if let Some(idx) = navigate_to {
-                    state.breadcrumbs.truncate(idx + 1);
-                    if let Some(target) = state.breadcrumbs.last() {
-                        state.current_path = target.clone();
-                        action = TreemapAction::TriggerScan(target.clone());
-                    }
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if state.is_scanning {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new(&state.scan_progress_msg)
-                                .size(11.0)
-                                .color(theme.accent()),
-                        );
-                    } else {
-                        let total: u64 = state.items.iter().map(|i| i.bytes).sum();
-                        ui.label(
-                            RichText::new(format!(
-                                "{} items · {}",
-                                state.items.len(),
-                                human_bytes(total)
-                            ))
-                            .color(theme.text_secondary())
-                            .size(11.5),
-                        );
-                    }
-                });
+    card_frame(theme, 10).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t("Storage Treemap")).size(18.0).strong());
+            ui.separator();
+            if ui
+                .add(action_button(theme, t("Scan Current"), true, theme.accent()))
+                .clicked()
+            {
+                action = TreemapAction::TriggerScan(state.current_path.clone());
+            }
+            if ui.button(t("Scan Home")).clicked() {
+                let home = macmaid_core::safety::dirs_home().unwrap_or_else(|| PathBuf::from("."));
+                action = TreemapAction::TriggerScan(home);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // The scan progress strip above already animates; a second spinner would only
+                // repeat it.
+                let total: u64 = state.items.iter().map(|item| item.bytes).sum();
+                // While directories are still being measured the header is a subtotal, not the
+                // folder's size. A finished walk with unreadable descendants stays partial too.
+                let status = if state.items.is_measuring() {
+                    format!(" · {}", t("Subtotal"))
+                } else if state.items.is_partial() {
+                    format!(" · {}", t("Partial total"))
+                } else {
+                    String::new()
+                };
+                trailing_label(
+                    ui,
+                    RichText::new(format!(
+                        "{} {} · {}{}",
+                        state.items.len(),
+                        t("items"),
+                        human_bytes(total),
+                        status
+                    ))
+                    .color(theme.text_secondary())
+                    .size(11.0),
+                );
             });
         });
+        ui.add_space(5.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("{}:", t("Path")))
+                    .size(10.5)
+                    .color(theme.text_secondary()),
+            );
+            let mut navigate_to = None;
+            for (index, path) in state.breadcrumbs.iter().enumerate() {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "/".into());
+                let last = index + 1 == state.breadcrumbs.len();
+                if last {
+                    ui.label(RichText::new(name).size(11.0).strong());
+                } else if ui
+                    .add(egui::Link::new(RichText::new(name).size(11.0)))
+                    .clicked()
+                {
+                    navigate_to = Some(index);
+                }
+                if !last {
+                    ui.label(RichText::new("›").color(theme.text_secondary()));
+                }
+            }
+            if let Some(index) = navigate_to {
+                if let Some(target) = state.breadcrumbs.get(index).cloned() {
+                    action = TreemapAction::Navigate(target);
+                }
+            }
+        });
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(t(
+                "Folder sizes include their subfolders. Each listing counts shared hard links once, so tiles are shares of this folder and are not a guarantee of reclaimable space.",
+            ))
+            .size(10.0)
+            .color(theme.text_secondary()),
+        );
+    });
 
+    scan_progress_indicator(ui, theme, progress, language);
     ui.add_space(8.0);
 
-    // Central GPU-Rendered Treemap Area
-    let canvas_size = ui.available_size() - Vec2::new(0.0, 52.0); // Reserve 52px for bottom hover bar
+    // A zero-byte entry has no proportional area and the tail of a very wide directory is drawn as
+    // one aggregate rectangle. Reserve a strip for the compact list that keeps those entries
+    // reachable, so neither has to be given an invented byte weight to earn a rectangle.
+    let fallback_reserve = if needs_fallback_list(&state.items) {
+        160.0
+    } else {
+        0.0
+    };
+    let available = ui.available_size() - Vec2::new(0.0, TREEMAP_CARD_RESERVE + fallback_reserve);
+    let canvas_size = Vec2::new(available.x.max(1.0), available.y.max(1.0));
     let (response, painter) = ui.allocate_painter(canvas_size, Sense::click_and_drag());
     let bounds = response.rect;
+    painter.rect_filled(bounds, CornerRadius::same(9), theme.card_bg());
 
-    // Background canvas frame
-    painter.rect_filled(bounds, CornerRadius::same(8), theme.card_bg());
-    painter.rect_stroke(
-        bounds,
-        CornerRadius::same(8),
-        theme.card_border(),
-        egui::StrokeKind::Inside,
-    );
-
+    let mut undrawn: Vec<&DirectoryEntry> = Vec::new();
     if state.items.is_empty() {
-        let center = bounds.center();
         painter.text(
-            center,
+            bounds.center(),
             egui::Align2::CENTER_CENTER,
             if state.is_scanning {
-                "Analyzing storage..."
+                t("Scanning...")
+            } else if state.has_scanned {
+                t("No storage data yet.")
             } else {
-                "Click 'Scan Current' or 'Scan Home' to visualize disk usage"
+                t("Visualize disk space with a responsive, squarified treemap.")
             },
-            egui::FontId::proportional(14.0),
+            egui::FontId::proportional(13.5),
             theme.text_secondary(),
         );
     } else {
         let padding = 4.0;
-        let inner_x = bounds.min.x + padding;
-        let inner_y = bounds.min.y + padding;
-        let inner_w = (bounds.width() - padding * 2.0).max(10.0);
-        let inner_h = (bounds.height() - padding * 2.0).max(10.0);
+        let rects = compute_treemap_layout(
+            &state.items,
+            bounds.min.x + padding,
+            bounds.min.y + padding,
+            (bounds.width() - padding * 2.0).max(10.0),
+            (bounds.height() - padding * 2.0).max(10.0),
+        );
+        let pointer = response.hover_pos();
+        let clicked = response.clicked();
+        let mut hovered = None;
+        let mut clicked_tile = None;
+        let mut drilldown = None;
+        let mut drawn_paths = HashSet::new();
 
-        let rects = compute_treemap_layout(&state.items, inner_x, inner_y, inner_w, inner_h);
-
-        let pointer_pos = response.hover_pos();
-        let mut newly_hovered: Option<TreemapRect> = None;
-        let mut drilldown_path: Option<PathBuf> = None;
-
-        for r in rects {
-            let item_rect = Rect::from_min_size(Pos2::new(r.x, r.y), Vec2::new(r.w, r.h));
-            let is_hovered = pointer_pos.map(|p| item_rect.contains(p)).unwrap_or(false);
-
+        for item in rects {
+            if !item.is_aggregate {
+                drawn_paths.insert(item.path.clone());
+            }
+            let rect = Rect::from_min_size(Pos2::new(item.x, item.y), Vec2::new(item.w, item.h));
+            let is_hovered = pointer.is_some_and(|position| rect.contains(position));
+            let is_pinned = state
+                .pinned_item
+                .as_ref()
+                .is_some_and(|pinned| pinned.path == item.path);
             if is_hovered {
-                newly_hovered = Some(r.clone());
-                if response.double_clicked() && r.is_dir {
-                    drilldown_path = Some(r.path.clone());
+                hovered = Some(item.clone());
+                if clicked {
+                    clicked_tile = Some(item.clone());
+                }
+                if response.double_clicked() && item.is_dir && !item.is_aggregate {
+                    // Navigation interrupts the measurement; it never waits for it.
+                    drilldown = Some(item.path.clone());
                 }
             }
-
-            // Fill color with subtle alpha for modern glass aesthetic
-            let base_color = r.category.color();
-            let fill_color = if is_hovered {
-                Color32::from_rgba_premultiplied(
-                    base_color.r(),
-                    base_color.g(),
-                    base_color.b(),
-                    210,
-                )
-            } else {
-                Color32::from_rgba_premultiplied(
-                    base_color.r(),
-                    base_color.g(),
-                    base_color.b(),
-                    150,
-                )
-            };
-
-            let stroke = if is_hovered {
-                Stroke::new(2.0_f32, Color32::WHITE)
-            } else {
-                Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(0, 0, 0, 40))
-            };
-
+            let base = item.category.color();
+            let alpha = if is_hovered || is_pinned { 225 } else { 165 };
             painter.rect(
-                item_rect.shrink(1.0),
-                CornerRadius::same(4),
-                fill_color,
-                stroke,
+                rect.shrink(1.0),
+                CornerRadius::same(3),
+                Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha),
+                if is_pinned {
+                    Stroke::new(2.5_f32, Color32::WHITE)
+                } else if is_hovered {
+                    Stroke::new(1.5_f32, Color32::WHITE)
+                } else {
+                    Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(0, 0, 0, 35))
+                },
                 egui::StrokeKind::Inside,
             );
-
-            // Paint text label if rect is large enough
-            if r.w >= 45.0 && r.h >= 24.0 {
-                let text_pos = item_rect.min + Vec2::new(5.0, 5.0);
-                let label_text = format!("{}\n{}", r.name, human_bytes(r.bytes));
-                painter.text(
-                    text_pos,
-                    egui::Align2::LEFT_TOP,
-                    label_text,
-                    egui::FontId::proportional(10.5),
-                    Color32::WHITE,
-                );
+            if item.w >= TILE_LABEL_MIN_WIDTH && item.h >= TILE_LABEL_MIN_HEIGHT {
+                let size = tile_size_line(item.bytes, item.state, language);
+                paint_tile_label(&painter, rect, &item.name, &size);
             }
         }
+        state.hovered_item = hovered;
+        if clicked {
+            // A click is the only way to select, so the action card acts on what the user picked
+            // deliberately rather than on whatever the pointer happens to cross on its way to the
+            // buttons. Clicking the empty canvas clears the selection, and an aggregate rectangle
+            // is not a real entry, so it never becomes one.
+            state.pinned_item = clicked_tile.filter(|item| !item.is_aggregate);
+        }
+        undrawn = undrawn_entries(&state.items, &drawn_paths);
 
-        state.hovered_item = newly_hovered;
+        if !undrawn.is_empty() && drawn_paths.is_empty() {
+            painter.text(
+                bounds.center(),
+                egui::Align2::CENTER_CENTER,
+                t("No file sizes to draw yet. Open a folder from the list below."),
+                egui::FontId::proportional(13.0),
+                theme.text_secondary(),
+            );
+        }
 
-        if let Some(target) = drilldown_path {
-            state.current_path = target.clone();
-            state.breadcrumbs.push(target.clone());
-            action = TreemapAction::TriggerScan(target);
+        if let Some(target) = drilldown {
+            action = TreemapAction::Navigate(target);
         }
     }
 
     ui.add_space(8.0);
-
-    // Bottom Hover Inspection Bar
-    egui::Frame::NONE
-        .fill(theme.card_bg())
-        .stroke(theme.card_border())
-        .corner_radius(theme.corner_radius_md())
-        .inner_margin(8.0)
-        .show(ui, |ui| {
+    card_frame(theme, 9).show(ui, |ui| {
+        // The card follows the deliberate selection, so its actions survive the pointer leaving the
+        // canvas. With nothing selected it previews the hovered entry read-only: a hover ends as
+        // soon as the pointer moves towards the buttons, so it can never target one.
+        let pinned = state.pinned_item.as_ref();
+        if let Some(item) = pinned.or(state.hovered_item.as_ref()) {
+            let selection = pinned.is_some_and(|selection| selection.path == item.path);
+            let full_path = item.path.to_string_lossy().to_string();
+            // One truncated label per line. A name or a path of this card's width is normally wider
+            // than the center column, and a label that paints its whole text instead of shortening
+            // it pushes everything beside it — the buttons included — out of the card. The full
+            // path stays one hover away.
+            ui.add(egui::Label::new(RichText::new(&item.name).strong()).truncate())
+                .on_hover_text(&full_path);
             ui.horizontal(|ui| {
-                if let Some(ref it) = state.hovered_item {
-                    ui.label(RichText::new(&it.name).strong());
-                    ui.label(
-                        RichText::new(human_bytes(it.bytes))
-                            .color(theme.accent())
-                            .strong(),
-                    );
-                    ui.label(
-                        RichText::new(format!("({:.1}%)", it.percentage))
-                            .color(theme.text_secondary()),
-                    );
-
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(it.path.to_string_lossy().to_string())
-                            .size(11.0)
-                            .color(theme.text_secondary()),
-                    );
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button(RichText::new("Move to Trash").color(theme.danger()))
-                            .clicked()
-                        {
-                            action = TreemapAction::StageTrash(it.path.clone(), it.bytes);
-                        }
-
-                        if ui.button("Reveal in Finder").clicked() {
-                            let _ = run_command(
-                                "/usr/bin/open",
-                                &["-R", &it.path.to_string_lossy()],
-                                Duration::from_secs(5),
-                                None,
-                            );
-                        }
-                    });
-                } else {
-                    ui.label(
-                        RichText::new(
-                            "Hover over an item to inspect details · Double-click a folder to drill down",
-                        )
-                        .color(theme.text_secondary())
-                        .size(11.5),
-                    );
-                }
+                ui.label(
+                    RichText::new(folder_size_label(item.bytes, item.state, language))
+                        .color(theme.accent())
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new(format!("{:.1}%", item.percentage)).color(theme.text_secondary()),
+                );
             });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&full_path)
+                        .size(10.5)
+                        .color(theme.text_secondary()),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&full_path);
+            if selection {
+                // The actions get a row of their own, so the card's text can never take the width
+                // they need, and the row wraps instead of clipping a button at the narrowest
+                // window the app allows.
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    // `open` takes an argument string, so a path that is not valid UTF-8 cannot be
+                    // passed to it exactly. The action is disabled rather than run on a lossy path.
+                    match item.path.to_str() {
+                        Some(path) => {
+                            if ui.button(t("Reveal in Finder")).clicked() {
+                                let _ = run_command(
+                                    "/usr/bin/open",
+                                    &["-R", path],
+                                    Duration::from_secs(5),
+                                    None,
+                                );
+                            }
+                        }
+                        None => {
+                            ui.add_enabled(false, egui::Button::new(t("Reveal in Finder")));
+                        }
+                    }
+                    if ui
+                        .button(RichText::new(t("Move to Trash")).color(theme.danger()))
+                        .clicked()
+                    {
+                        action = TreemapAction::StageTrash(item.path.clone());
+                    }
+                });
+            }
+        } else {
+            ui.label(
+                RichText::new(format!(
+                    "{} {}",
+                    t("Hover over an item to inspect it."),
+                    t("Double-click a folder to open it.")
+                ))
+                .color(theme.text_secondary())
+                .size(11.0),
+            );
+        }
+    });
+
+    if !undrawn.is_empty() {
+        ui.add_space(8.0);
+        card_frame(theme, 9).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t("Also in this folder")).strong().size(11.0));
+                ui.label(
+                    RichText::new(t("Entries without a drawn rectangle are listed here."))
+                        .size(10.0)
+                        .color(theme.text_secondary()),
+                );
+            });
+            ui.add_space(4.0);
+            let row_height = ui.spacing().interact_size.y;
+            egui::ScrollArea::vertical()
+                .id_salt("treemap_undrawn")
+                .max_height(96.0)
+                .show_rows(ui, row_height, undrawn.len(), |ui, row_range| {
+                    for index in row_range {
+                        let item = undrawn[index];
+                        let size = folder_size_label(item.bytes, item.state, language);
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(row_height);
+                            if item.is_dir {
+                                if ui
+                                    .add(egui::Link::new(
+                                        RichText::new(format!("{}/", item.name)).size(11.0),
+                                    ))
+                                    .clicked()
+                                {
+                                    action = TreemapAction::Navigate(item.path.clone());
+                                }
+                            } else {
+                                ui.label(RichText::new(item.name.clone()).size(11.0));
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    trailing_label(
+                                        ui,
+                                        RichText::new(size)
+                                            .size(10.5)
+                                            .color(theme.text_secondary()),
+                                    );
+                                },
+                            );
+                        });
+                    }
+                });
         });
+    }
 
     action
 }

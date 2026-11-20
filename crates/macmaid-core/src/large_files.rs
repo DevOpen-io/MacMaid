@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 use walkdir::WalkDir;
 
 use crate::cancellation::CancellationToken;
+use crate::scan_utils::{is_excluded_directory, is_excluded_file, safe_user_scan_roots};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,53 +33,52 @@ impl LargeOldFileScanner {
         let cutoff =
             older_than_days.map(|days| SystemTime::now() - Duration::from_secs(days * 86400));
         let mut results = Vec::new();
-        let mut scanned = 0;
+        let mut scanned: usize = 0;
 
-        for root in paths {
-            if !root.exists() {
-                continue;
-            }
-            for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
-                if let Some(token) = cancellation {
-                    if token.is_cancelled() {
-                        return Vec::new();
-                    }
+        for root in safe_user_scan_roots(paths) {
+            let walker = WalkDir::new(root)
+                .follow_links(false)
+                .into_iter()
+                .filter_entry(|entry| !is_excluded_directory(entry.path()));
+            for entry in walker.filter_map(Result::ok) {
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return Vec::new();
                 }
                 scanned += 1;
-                if scanned % 500 == 0 {
+                if scanned.is_multiple_of(500) {
                     progress(scanned, &entry.path().to_string_lossy());
                 }
 
-                if let Ok(meta) = entry.metadata() {
-                    if meta.is_file() && meta.len() >= min_size {
-                        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                        if let Some(cut) = cutoff {
-                            if mtime > cut {
-                                continue;
-                            }
-                        }
-                        let dt: DateTime<Utc> = mtime.into();
-                        let path = entry.into_path();
-                        let name = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string();
-                        let extension = path
-                            .extension()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string();
-
-                        results.push(LargeOldFile {
-                            path: path.to_string_lossy().to_string(),
-                            name,
-                            size: meta.len(),
-                            modified: dt.to_rfc3339(),
-                            extension,
-                        });
-                    }
+                let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                    continue;
+                };
+                if !meta.is_file() || is_excluded_file(entry.path()) || meta.len() < min_size {
+                    continue;
                 }
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                if cutoff.is_some_and(|cut| mtime > cut) {
+                    continue;
+                }
+                let dt: DateTime<Utc> = mtime.into();
+                let path = entry.into_path();
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                let extension = path
+                    .extension()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+
+                results.push(LargeOldFile {
+                    path: path.to_string_lossy().to_string(),
+                    name,
+                    size: meta.len(),
+                    modified: dt.to_rfc3339(),
+                    extension,
+                });
             }
         }
 

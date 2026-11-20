@@ -1,3 +1,4 @@
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -93,7 +94,6 @@ pub fn cleanup_plan(title: &str, items: &[CleanupItem]) -> ReviewPlan {
             ActionType::RemoveChildren => "Permanent delete contents",
             ActionType::MoveToTrash => "Move to Trash (recoverable)",
             ActionType::Command => "Manager command",
-            ActionType::CommandWithCacheFallback => "Manager command with cache fallback",
             ActionType::ManualCacheFallback => "Manual cache fallback",
         };
 
@@ -132,6 +132,7 @@ pub fn cleanup_plan(title: &str, items: &[CleanupItem]) -> ReviewPlan {
 pub fn application_plan(app: &InstalledApplication, components: &[AppComponent]) -> ReviewPlan {
     let mut review_items = Vec::with_capacity(components.len() + 1);
     let mut total_bytes = app.bytes;
+    let mut requires_extra_opt_in = false;
     let is_cask = app.brew_cask.is_some();
 
     // App bundle itself
@@ -157,6 +158,7 @@ pub fn application_plan(app: &InstalledApplication, components: &[AppComponent])
         }
         total_bytes += comp.bytes;
         let is_user_data = comp.risk.contains("userData") || comp.risk.contains("Preferences");
+        requires_extra_opt_in |= is_user_data;
         review_items.push(ReviewItem {
             key: comp.path.clone(),
             label: comp.label.clone(),
@@ -181,7 +183,7 @@ pub fn application_plan(app: &InstalledApplication, components: &[AppComponent])
         impact: "The app must be closed. User-data components require explicit opt-in.".into(),
         estimate_note: "Application bundle and selected leftovers will move to ~/.Trash.".into(),
         total_bytes,
-        requires_extra_opt_in: true,
+        requires_extra_opt_in,
     }
 }
 
@@ -377,7 +379,7 @@ pub fn large_files_trash_plan(paths: &[PathBuf], estimated_bytes: u64) -> Review
             .into(),
         estimate_note: "Recoverable from ~/.Trash.".into(),
         total_bytes: estimated_bytes,
-        requires_extra_opt_in: false,
+        requires_extra_opt_in: true,
     }
 }
 
@@ -526,13 +528,38 @@ impl AuthorizationManager {
     }
 
     pub fn bump_generation(&self, scope: &str) {
-        let mut gens = self.generations.lock().unwrap();
+        let mut gens = self
+            .generations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = gens.entry(scope.to_string()).or_insert(0);
         *entry += 1;
     }
 
+    pub fn bump_all_generations(&self) {
+        for scope in [
+            "clean",
+            "whitelist",
+            "apps",
+            "purge",
+            "developer",
+            "memory",
+            "analyzer",
+            "duplicates",
+            "large-files",
+            "downloads",
+            "snapshots",
+            "browser",
+        ] {
+            self.bump_generation(scope);
+        }
+    }
+
     pub fn generation(&self, scope: &str) -> u64 {
-        let gens = self.generations.lock().unwrap();
+        let gens = self
+            .generations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         gens.get(scope).copied().unwrap_or(0)
     }
 
@@ -549,7 +576,10 @@ impl AuthorizationManager {
         let sig = self.compute_signature(scope, &payload);
         let full_token = format!("{payload}:{sig}");
 
-        let mut tokens = self.active_tokens.lock().unwrap();
+        let mut tokens = self
+            .active_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Prune old tokens if exceeding capacity
         if tokens.len() >= 256 {
             tokens.retain(|_, t| now.saturating_sub(t.created_at) < DEFAULT_MAX_TOKEN_AGE_SECS);
@@ -629,8 +659,16 @@ impl AuthorizationManager {
             return Err(AuthorizationError::InvalidSignature);
         }
 
-        // 5. Check active tokens map and consume (SINGLE-USE!)
-        let mut tokens = self.active_tokens.lock().unwrap();
+        // 5. Extra opt-in check for aggressive/user-data operations
+        if plan.requires_extra_opt_in && !extra_opt_in {
+            return Err(AuthorizationError::ExtraOptInRequired);
+        }
+
+        // 6. Check active tokens map and consume (SINGLE-USE!)
+        let mut tokens = self
+            .active_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         match tokens.remove(token) {
             Some(record) => {
                 if record.scope != scope
@@ -645,18 +683,15 @@ impl AuthorizationManager {
             }
         }
 
-        // 6. Extra opt-in check for aggressive/user-data operations
-        if plan.requires_extra_opt_in && !extra_opt_in {
-            return Err(AuthorizationError::ExtraOptInRequired);
-        }
-
         Ok(())
     }
 
     fn compute_signature(&self, scope: &str, payload: &str) -> String {
         let message = format!("{scope}:{payload}");
-        let hmac = hmac_sha256(&self.secret, message.as_bytes());
-        format!("{:x}", Sha256::digest(hmac))
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(&self.secret).expect("HMAC accepts keys of any length");
+        mac.update(message.as_bytes());
+        format!("{:x}", mac.finalize().into_bytes())
     }
 }
 
@@ -666,33 +701,6 @@ pub static AUTHORIZATION_MANAGER: LazyLock<AuthorizationManager> =
 // ──────────────────────────────────────────────
 // Crypto Helper Functions
 // ──────────────────────────────────────────────
-
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut k = [0u8; 64];
-    if key.len() > 64 {
-        let hash = Sha256::digest(key);
-        k[..32].copy_from_slice(&hash);
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-
-    let mut k_ipad = [0x36u8; 64];
-    let mut k_opad = [0x5cu8; 64];
-    for i in 0..64 {
-        k_ipad[i] ^= k[i];
-        k_opad[i] ^= k[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(k_ipad);
-    inner.update(message);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(k_opad);
-    outer.update(inner_hash);
-    outer.finalize().into()
-}
 
 fn constant_time_eq_str(a: &str, b: &str) -> bool {
     let a_bytes = a.as_bytes();
