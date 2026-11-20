@@ -1,17 +1,19 @@
+use crate::icons::{icon_badge, Icon};
 use crate::scan_progress::ActiveScan;
 use crate::theme::ThemeMode;
-use crate::treemap_cache::{TreemapListing, TreemapSessionCache};
+use crate::treemap_cache::{TreemapListing, TreemapPatchOutcome, TreemapSessionCache};
 use crate::treemap_layout::{
     compute_treemap_layout, TreemapCategory, TreemapRect, TREEMAP_MAX_RECTANGLES,
 };
+use crate::views::sidebar::NavTab;
 use crate::views::widgets::{action_button, card_frame, scan_progress_indicator, trailing_label};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use macmaid_core::analyzer::{DirectoryEntry, EntryMeasurement, MeasurementState};
 use macmaid_core::i18n::{translate, Language};
-use macmaid_core::system::{human_bytes, run_command};
-use std::collections::HashSet;
+use macmaid_core::operations::RemovedEntryRecord;
+use macmaid_core::system::human_bytes;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 /// Which kind of directory change the canvas is asked to make.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +180,45 @@ impl TreemapViewState {
     /// than one per frame. A canvas that is already walking keeps the request: the walk in flight
     /// decides the listing, and the request survives if that walk turns out to predate the
     /// operation.
+    /// Apply verified whole-entry removals directly to the canvas listing.
+    ///
+    /// Returns `true` if the canvas stays trustworthy (either updated in place or unaffected),
+    /// or `false` if the canvas had to be invalidated and must walk the disk again.
+    pub fn apply_removed_entries(
+        &mut self,
+        removed: &[RemovedEntryRecord],
+        trash_dir: Option<&Path>,
+        resolved_bytes: &HashMap<PathBuf, Option<u64>>,
+    ) -> bool {
+        if !self.has_scanned && !self.is_scanning {
+            return true;
+        }
+        if self.is_scanning || !self.items.complete || self.items.walk_failed {
+            self.invalidate();
+            return false;
+        }
+        let mut updated = false;
+        for record in removed {
+            let bytes = resolved_bytes.get(&record.path).copied().flatten();
+            match self
+                .items
+                .apply_removed_entry(&self.current_path, record, bytes, trash_dir)
+            {
+                TreemapPatchOutcome::Evict => {
+                    self.invalidate();
+                    return false;
+                }
+                TreemapPatchOutcome::Updated => updated = true,
+                TreemapPatchOutcome::Unaffected => {}
+            }
+        }
+        if updated {
+            self.hovered_item = None;
+            self.pinned_item = None;
+        }
+        true
+    }
+
     pub fn take_entry_refresh(&mut self) -> Option<PathBuf> {
         if !self.pending_refresh {
             return None;
@@ -217,6 +258,7 @@ pub enum TreemapAction {
     Navigate(PathBuf),
     /// Walk the directory again even when the session has a listing for it.
     TriggerScan(PathBuf),
+    RevealInFinder(PathBuf),
     StageTrash(PathBuf),
 }
 
@@ -426,12 +468,25 @@ pub fn render_treemap_view(
     let mut action = TreemapAction::None;
     let t = |key| translate(key, language);
 
+    let treemap_accent = NavTab::StorageTreemap.accent_color(theme);
     card_frame(theme, 10).show(ui, |ui| {
         ui.horizontal(|ui| {
+            icon_badge(
+                ui,
+                Icon::Treemap,
+                treemap_accent.gamma_multiply(0.16),
+                treemap_accent,
+                22.0,
+            );
             ui.label(RichText::new(t("Storage Treemap")).size(18.0).strong());
             ui.separator();
             if ui
-                .add(action_button(theme, t("Scan Current"), true, theme.accent()))
+                .add(action_button(
+                    theme,
+                    t("Scan Current"),
+                    true,
+                    treemap_accent,
+                ))
                 .clicked()
             {
                 action = TreemapAction::TriggerScan(state.current_path.clone());
@@ -665,14 +720,9 @@ pub fn render_treemap_view(
                     // `open` takes an argument string, so a path that is not valid UTF-8 cannot be
                     // passed to it exactly. The action is disabled rather than run on a lossy path.
                     match item.path.to_str() {
-                        Some(path) => {
+                        Some(_) => {
                             if ui.button(t("Reveal in Finder")).clicked() {
-                                let _ = run_command(
-                                    "/usr/bin/open",
-                                    &["-R", path],
-                                    Duration::from_secs(5),
-                                    None,
-                                );
+                                action = TreemapAction::RevealInFinder(item.path.clone());
                             }
                         }
                         None => {

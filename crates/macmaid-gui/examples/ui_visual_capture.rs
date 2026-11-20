@@ -19,6 +19,8 @@
 //!   `NSWorkspace` path the product uses. The list is fixed; `/Applications` and the home folder
 //!   are never enumerated, and the window still ignores all input.
 
+#[path = "../tests/support/redesigned_fixtures.rs"]
+mod redesigned_fixtures;
 #[path = "../tests/support/ui_fixture.rs"]
 mod ui_fixture;
 
@@ -30,11 +32,15 @@ use macmaid_gui::branding::BrandedLogo;
 use macmaid_gui::scan_progress::{ScanProgress, ScanProgressRegistry, ScanScope};
 use macmaid_gui::theme::ThemeMode;
 use macmaid_gui::views::app_uninstaller::{render_app_uninstaller_view, AppUninstallerViewState};
+use macmaid_gui::views::browser::render_browser_privacy_view;
 use macmaid_gui::views::developer::render_developer_storage_view;
 use macmaid_gui::views::duplicates::render_duplicates_view;
 use macmaid_gui::views::large_files::render_large_files_view;
 use macmaid_gui::views::project_purge::render_project_purge_view;
-use macmaid_gui::views::sidebar::{render_sidebar, NavTab, SIDEBAR_WIDTH};
+use macmaid_gui::views::sidebar::{
+    render_sidebar_with_status, NavTab, SidebarDiskSummary, SIDEBAR_WIDTH,
+};
+use macmaid_gui::views::smart_clean::render_smart_clean_view;
 use std::path::PathBuf;
 
 const MAX_FRAMES: u32 = 240;
@@ -122,32 +128,38 @@ fn probed_application(bundle_path: &str) -> Option<InstalledApplication> {
 
 #[derive(Clone, Copy)]
 enum CaptureView {
+    SmartClean,
     Apps,
     Developer,
     ProjectPurge,
     LargeFiles,
     Duplicates,
+    Browser,
 }
 
 impl CaptureView {
     fn parse(value: &str) -> Option<Self> {
         match value {
+            "smart-clean" => Some(Self::SmartClean),
             "apps" => Some(Self::Apps),
             "developer" => Some(Self::Developer),
             "project-purge" => Some(Self::ProjectPurge),
             "large-files" => Some(Self::LargeFiles),
             "duplicates" => Some(Self::Duplicates),
+            "browser" => Some(Self::Browser),
             _ => None,
         }
     }
 
     fn slug(self) -> &'static str {
         match self {
+            Self::SmartClean => "smart-clean",
             Self::Apps => "apps",
             Self::Developer => "developer",
             Self::ProjectPurge => "project-purge",
             Self::LargeFiles => "large-files",
             Self::Duplicates => "duplicates",
+            Self::Browser => "browser",
         }
     }
 }
@@ -196,6 +208,22 @@ impl CaptureApp {
         let with_progress =
             std::env::var("MACMAID_CAPTURE_PROGRESS").is_ok_and(|value| value == "1");
         let (tab, render): (NavTab, ViewRenderer) = match view {
+            CaptureView::SmartClean => {
+                let mut state = redesigned_fixtures::populated_smart_clean_state();
+                let registry = with_progress.then(|| fixture_scan_progress(ScanScope::SmartClean));
+                if registry.is_some() {
+                    state.is_scanning = true;
+                }
+                (
+                    NavTab::SmartClean,
+                    Box::new(move |ui: &mut egui::Ui| {
+                        let progress = registry
+                            .as_ref()
+                            .and_then(|registry| registry.active(ScanScope::SmartClean));
+                        let _ = render_smart_clean_view(ui, &theme, &mut state, progress, language);
+                    }),
+                )
+            }
             CaptureView::Apps => {
                 let mut state = app_uninstaller_state(native_icons);
                 let registry =
@@ -281,6 +309,24 @@ impl CaptureApp {
                     }),
                 )
             }
+            CaptureView::Browser => {
+                let mut state = redesigned_fixtures::populated_browser_state();
+                let registry =
+                    with_progress.then(|| fixture_scan_progress(ScanScope::BrowserPrivacy));
+                if registry.is_some() {
+                    state.is_scanning = true;
+                }
+                (
+                    NavTab::BrowserPrivacy,
+                    Box::new(move |ui: &mut egui::Ui| {
+                        let progress = registry
+                            .as_ref()
+                            .and_then(|registry| registry.active(ScanScope::BrowserPrivacy));
+                        let _ =
+                            render_browser_privacy_view(ui, &theme, &mut state, progress, language);
+                    }),
+                )
+            }
         };
         let output_path = output_dir.join(format!(
             "{}-{}-{}-{}x{}.png",
@@ -351,7 +397,19 @@ impl eframe::App for CaptureApp {
                     .inner_margin(egui::Margin::symmetric(12, 0)),
             )
             .show(ctx, |ui| {
-                render_sidebar(ui, &mut tab, self.language, &mut theme, self.logo.texture());
+                let disk = SidebarDiskSummary {
+                    used_bytes: 315_000_000_000,
+                    total_bytes: 500_000_000_000,
+                    available_bytes: 185_000_000_000,
+                };
+                render_sidebar_with_status(
+                    ui,
+                    &mut tab,
+                    self.language,
+                    &mut theme,
+                    self.logo.texture(),
+                    Some(&disk),
+                );
             });
         egui::CentralPanel::default()
             .frame(
@@ -399,8 +457,8 @@ fn main() -> eframe::Result<()> {
     let view_name = env_or("MACMAID_CAPTURE_VIEW", "apps");
     let Some(view) = CaptureView::parse(&view_name) else {
         eprintln!(
-            "unknown MACMAID_CAPTURE_VIEW '{view_name}'; expected apps, developer, \
-             project-purge, large-files or duplicates"
+            "unknown MACMAID_CAPTURE_VIEW '{view_name}'; expected smart-clean, apps, developer, \
+             project-purge, large-files, duplicates or browser"
         );
         std::process::exit(2);
     };

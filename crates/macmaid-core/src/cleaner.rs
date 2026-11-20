@@ -312,8 +312,11 @@ impl Cleaner {
 
     fn remove_path(&self, raw: &Path) -> io::Result<()> {
         let authorize = || -> Result<(), PathSafetyError> {
-            self.safety.validate_deletion_path(raw)?;
-            self.config.require_unprotected(raw)?;
+            let validated = self.safety.validate_deletion_path(raw)?;
+            if self.safety.allowed_roots.contains(&validated) {
+                return Err(PathSafetyError::ProtectedPath(validated));
+            }
+            self.config.require_unprotected(&validated)?;
             Ok(())
         };
         authorize().map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
@@ -375,7 +378,8 @@ impl Cleaner {
                 self.config.require_unprotected(&child)?;
                 Ok(())
             };
-            if authorize().is_err() {
+            if let Err(error) = authorize() {
+                failures.push(format!("{}: {error}", child.display()));
                 continue;
             }
             if let Err(error) = remove_validated_path(&child, authorize) {
@@ -394,6 +398,8 @@ impl Cleaner {
     }
 
     fn move_to_trash(&self, raw: &Path) -> io::Result<PathBuf> {
+        require_utf8_trash_target(raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let authorize = || -> Result<(), PathSafetyError> {
             let path = PathSafety::validate_trash_candidate(raw)?;
             if std::fs::symlink_metadata(&path)
@@ -413,6 +419,7 @@ impl Cleaner {
         };
 
         authorize().map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+        self.require_no_protected_descendant(raw)?;
 
         let _trash = user_trash_directory()?;
         let destination = unique_trash_destination(raw)?;
@@ -451,11 +458,14 @@ impl Cleaner {
         };
 
         authorize().map_err(|e| e.to_string())?;
+        self.config
+            .require_no_protected_descendant(raw)
+            .map_err(|e| e.to_string())?;
+        let estimate = estimated_bytes.unwrap_or_else(|| size_of(raw, None));
         let _trash = user_trash_directory().map_err(|error| error.to_string())?;
         let destination = unique_trash_destination(raw).map_err(|e| e.to_string())?;
         move_to_trash_exclusive(raw, &destination, authorize).map_err(|e| e.to_string())?;
 
-        let estimate = estimated_bytes.unwrap_or_else(|| size_of(raw, None));
         let item = CleanupItem::new(
             CleanupCategory::Trash,
             raw.file_name().unwrap_or_default().to_string_lossy(),
@@ -467,16 +477,18 @@ impl Cleaner {
         );
 
         let operation_id = Uuid::new_v4().to_string();
-        let _ = self.logger.log_item(
-            &item,
-            "success",
-            None,
-            &operation_id,
-            Some(&destination),
-            estimate,
-            0,
-            Some("moved_to_trash_not_reclaimed"),
-        );
+        self.logger
+            .log_item(
+                &item,
+                "success",
+                None,
+                &operation_id,
+                Some(&destination),
+                estimate,
+                0,
+                Some("moved_to_trash_not_reclaimed"),
+            )
+            .map_err(|e| e.to_string())?;
 
         Ok(destination)
     }
@@ -537,12 +549,18 @@ fn user_trash_directory() -> io::Result<PathBuf> {
     let home =
         dirs_home().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "home unavailable"))?;
     let trash = home.join(".Trash");
-    if !trash.exists() {
-        std::fs::create_dir(&trash)?;
-        std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o700))?;
-    }
-    let meta = std::fs::symlink_metadata(&trash)?;
+    PathSafety::reject_symlink_ancestors(&trash)
+        .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error.to_string()))?;
     let uid = unsafe { libc::getuid() };
+    let meta = match std::fs::symlink_metadata(&trash) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir(&trash)?;
+            std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o700))?;
+            std::fs::symlink_metadata(&trash)?
+        }
+        Err(error) => return Err(error),
+    };
     if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

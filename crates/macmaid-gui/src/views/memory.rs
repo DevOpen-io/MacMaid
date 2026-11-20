@@ -1,6 +1,10 @@
 use crate::icons::{icon, Icon};
 use crate::theme::ThemeMode;
-use crate::views::widgets::{card_frame, empty_state, page_header, trailing_label};
+use crate::views::sidebar::NavTab;
+use crate::views::widgets::{
+    badge_pill, card_frame, page_header_with_icon, rich_empty_state, safety_assurance_strip,
+    trailing_label,
+};
 use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 use macmaid_core::i18n::{translate, Language};
@@ -42,10 +46,12 @@ pub fn render_memory_view(
 ) -> MemoryAction {
     let mut action = MemoryAction::None;
     let t = |key| translate(key, language);
+    let accent = NavTab::MemoryManagement.accent_color(theme);
 
-    if page_header(
+    if page_header_with_icon(
         ui,
         theme,
+        NavTab::MemoryManagement,
         t("Memory & CPU"),
         t("Inspect process memory, sustained growth and terminate only what you reviewed."),
         t("Refresh"),
@@ -55,34 +61,52 @@ pub fn render_memory_view(
     }
 
     ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
-        icon(ui, Icon::Search, theme.text_secondary(), 15.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut state.search_query)
-                .hint_text(t("Search..."))
-                .desired_width(200.0),
-        );
-        ui.checkbox(&mut state.group_by_app, t("Group by App"));
-        if state.is_refreshing {
-            ui.spinner();
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let total_rss: u64 = state
-                .processes
-                .iter()
-                .map(|process| process.rss_bytes)
-                .sum();
-            trailing_label(
-                ui,
-                RichText::new(format!(
-                    "{} {} · {} {}",
-                    state.processes.len(),
-                    t("processes"),
-                    t("Total"),
-                    human_bytes(total_rss)
-                ))
-                .color(theme.accent()),
+    safety_assurance_strip(
+        ui,
+        theme,
+        &[
+            (
+                Icon::Lock,
+                theme.warning(),
+                t("Protected macOS Services Locked"),
+            ),
+            (Icon::Shield, accent, t("PID Reuse Guard Active")),
+            (Icon::Info, theme.teal(), t("Graceful SIGTERM Only")),
+        ],
+    );
+
+    ui.add_space(8.0);
+    card_frame(theme, 10).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            icon(ui, Icon::Search, theme.text_secondary(), 15.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.search_query)
+                    .hint_text(t("Search..."))
+                    .desired_width(200.0),
             );
+            ui.checkbox(&mut state.group_by_app, t("Group by App"));
+            if state.is_refreshing {
+                ui.spinner();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let total_rss: u64 = state
+                    .processes
+                    .iter()
+                    .map(|process| process.rss_bytes)
+                    .sum();
+                trailing_label(
+                    ui,
+                    RichText::new(format!(
+                        "{} {} · {} {}",
+                        state.processes.len(),
+                        t("processes"),
+                        t("Total"),
+                        human_bytes(total_rss)
+                    ))
+                    .strong()
+                    .color(accent),
+                );
+            });
         });
     });
     ui.add_space(8.0);
@@ -100,14 +124,17 @@ pub fn render_memory_view(
         .collect::<Vec<_>>();
 
     if filtered.is_empty() {
-        empty_state(
+        rich_empty_state(
             ui,
             theme,
+            Icon::Memory,
+            accent,
             if state.has_loaded {
                 t("No processes found.")
             } else {
                 t("Loading...")
             },
+            "",
             state.is_refreshing,
         );
         return action;
@@ -142,14 +169,16 @@ pub fn render_memory_view(
                     )
                     .default_open(true)
                     .show(ui, |ui| {
-                        process_table(ui, theme, &processes, language, &mut action);
+                        process_table(ui, theme, &processes, language, accent, &mut action);
                     });
                 });
                 ui.add_space(5.0);
             }
         });
     } else {
-        process_table(ui, theme, &filtered, language, &mut action);
+        card_frame(theme, 10).show(ui, |ui| {
+            process_table(ui, theme, &filtered, language, accent, &mut action);
+        });
     }
 
     action
@@ -160,6 +189,7 @@ fn process_table(
     theme: &ThemeMode,
     processes: &[&ProcessInfo],
     language: Language,
+    accent: Color32,
     action: &mut MemoryAction,
 ) {
     let t = |key| translate(key, language);
@@ -167,11 +197,11 @@ fn process_table(
         .striped(true)
         .resizable(true)
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-        .column(Column::initial(180.0).at_least(110.0))
-        .column(Column::exact(65.0))
-        .column(Column::exact(100.0))
-        .column(Column::exact(65.0))
-        .column(Column::exact(85.0))
+        .column(Column::initial(170.0).at_least(100.0))
+        .column(Column::exact(60.0))
+        .column(Column::exact(96.0))
+        .column(Column::exact(58.0))
+        .column(Column::exact(84.0))
         .column(Column::remainder())
         .header(24.0, |mut header| {
             for label in [
@@ -183,23 +213,27 @@ fn process_table(
                 t("Action"),
             ] {
                 header.col(|ui| {
-                    ui.label(RichText::new(label).strong().size(11.0));
+                    ui.add(egui::Label::new(RichText::new(label).strong().size(11.0)).truncate());
                 });
             }
         })
         .body(|body| {
-            body.rows(25.0, processes.len(), |mut row| {
+            body.rows(27.0, processes.len(), |mut row| {
                 let process = processes[row.index()];
                 row.col(|ui| {
-                    ui.label(RichText::new(&process.name).size(11.5));
+                    ui.add(egui::Label::new(RichText::new(&process.name).size(11.5)).truncate());
                 });
                 row.col(|ui| {
-                    ui.label(RichText::new(process.pid.to_string()).size(11.0));
+                    ui.label(
+                        RichText::new(process.pid.to_string())
+                            .monospace()
+                            .size(10.5),
+                    );
                 });
                 row.col(|ui| {
                     ui.label(
                         RichText::new(human_bytes(process.rss_bytes))
-                            .color(theme.accent())
+                            .color(accent)
                             .strong()
                             .size(11.0),
                     );
@@ -209,10 +243,11 @@ fn process_table(
                 });
                 row.col(|ui| {
                     if process.is_protected {
-                        ui.label(
-                            RichText::new(t("Protected"))
-                                .color(theme.warning())
-                                .size(10.0),
+                        badge_pill(
+                            ui,
+                            theme.warning().gamma_multiply(0.16),
+                            theme.warning(),
+                            t("Protected"),
                         );
                     } else {
                         ui.label(
@@ -228,16 +263,12 @@ fn process_table(
                 });
                 row.col(|ui| {
                     if process.is_protected {
-                        icon(ui, Icon::Shield, theme.text_secondary(), 14.0);
+                        icon(ui, Icon::Lock, theme.warning(), 13.0);
                         return;
                     }
                     ui.horizontal(|ui| {
                         if ui
-                            .button(
-                                RichText::new(t("Stop"))
-                                    .color(Color32::from_rgb(255, 159, 10))
-                                    .size(10.5),
-                            )
+                            .button(RichText::new(t("Stop")).color(theme.warning()).size(10.5))
                             .on_hover_text(t("Send SIGTERM"))
                             .clicked()
                         {

@@ -19,7 +19,7 @@ const EXCLUDED_DIRECTORY_NAMES: &[&str] = &[
 ];
 
 pub fn safe_user_scan_roots(paths: &[PathBuf]) -> Vec<PathBuf> {
-    let Some(home) = dirs_home() else {
+    let Some(home) = dirs_home().and_then(|h| PathSafety::lexical(h).ok()) else {
         return Vec::new();
     };
     let mut roots = Vec::new();
@@ -27,10 +27,13 @@ pub fn safe_user_scan_roots(paths: &[PathBuf]) -> Vec<PathBuf> {
         let Ok(path) = PathSafety::lexical(path) else {
             continue;
         };
-        if !path.starts_with(&home) {
+        let Ok(relative) = path.strip_prefix(&home) else {
             continue;
-        }
-        if is_excluded_directory(&path) {
+        };
+        if relative
+            .components()
+            .any(|component| is_excluded_directory(Path::new(component.as_os_str())))
+        {
             continue;
         }
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -63,8 +66,13 @@ pub fn is_excluded_directory(path: &Path) -> bool {
     let lower = name.to_lowercase();
     lower.ends_with(".app")
         || lower.ends_with(".photoslibrary")
+        || lower.ends_with(".photolibrary")
+        || lower.ends_with(".musiclibrary")
+        || lower.ends_with(".tvlibrary")
         || lower.ends_with(".bundle")
         || lower.ends_with(".framework")
+        || lower.ends_with(".keychain")
+        || lower.ends_with(".keychain-db")
 }
 
 pub fn is_excluded_file(path: &Path) -> bool {

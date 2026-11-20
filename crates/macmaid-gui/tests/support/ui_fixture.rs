@@ -325,6 +325,7 @@ pub fn populated_app_uninstaller_state() -> AppUninstallerViewState {
         .collect();
     AppUninstallerViewState {
         is_loading: false,
+        is_loading_components: false,
         apps,
         selected_app_index: Some(4),
         app_components: components,

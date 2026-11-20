@@ -1,7 +1,10 @@
+use crate::icons::Icon;
 use crate::scan_progress::ActiveScan;
 use crate::theme::ThemeMode;
+use crate::views::sidebar::NavTab;
 use crate::views::widgets::{
-    empty_state, page_header, row_frame, scan_progress_indicator, summary_bar, trailing_label,
+    badge_pill, page_header_with_icon, rich_empty_state, row_frame, safety_assurance_strip,
+    scan_progress_indicator, summary_bar, trailing_label,
 };
 use eframe::egui::{self, RichText};
 use macmaid_core::i18n::{translate, Language};
@@ -43,10 +46,12 @@ pub fn render_project_purge_view(
 ) -> ProjectPurgeAction {
     let mut action = ProjectPurgeAction::None;
     let t = |key| translate(key, language);
+    let accent = NavTab::ProjectPurge.accent_color(theme);
 
-    if page_header(
+    if page_header_with_icon(
         ui,
         theme,
+        NavTab::ProjectPurge,
         t("Project Purge"),
         t("Only generated artifacts with a valid project marker are shown."),
         t("Scan Projects"),
@@ -57,6 +62,17 @@ pub fn render_project_purge_view(
 
     scan_progress_indicator(ui, theme, progress, language);
     ui.add_space(8.0);
+    safety_assurance_strip(
+        ui,
+        theme,
+        &[
+            (Icon::Folder, theme.success(), t("Source Code Untouched")),
+            (Icon::CheckCircle, accent, t("Marker Verified")),
+            (Icon::Trash, theme.teal(), t("Trash-First Recovery")),
+        ],
+    );
+    ui.add_space(8.0);
+
     ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new(format!("{}:", t("Path")))
@@ -64,30 +80,36 @@ pub fn render_project_purge_view(
                 .color(theme.text_secondary()),
         );
         for path in &state.search_paths {
+            let path_text = path.to_string_lossy();
             egui::Frame::NONE
-                .fill(theme.bg())
+                .fill(theme.elevated_bg())
                 .corner_radius(theme.corner_radius_sm())
                 .inner_margin(egui::Margin::symmetric(7, 3))
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(path.to_string_lossy())
-                            .size(10.5)
-                            .color(theme.text_secondary()),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(path_text.as_ref())
+                                .size(10.5)
+                                .color(theme.text_secondary()),
+                        )
+                        .truncate(),
                     );
                 });
         }
     });
-    ui.label(
-        RichText::new(t(
-            "Your home folder is searched recursively. Library, hidden folders and app bundles are skipped, and generated artifact contents are not searched for nested projects. macOS controls folder access: it may ask for Desktop or Documents access, and a folder it refuses to open is omitted instead of guessed at. Root access is never used.",
-        ))
-        .size(10.5)
-        .color(theme.text_secondary()),
+    ui.add_space(4.0);
+    ui.add(
+        egui::Label::new(
+            RichText::new(t(
+                "Your home folder is searched recursively. Library, hidden folders and app bundles are skipped, and generated artifact contents are not searched for nested projects. macOS controls folder access: it may ask for Desktop or Documents access, and a folder it refuses to open is omitted instead of guessed at. Root access is never used.",
+            ))
+            .size(10.5)
+            .color(theme.text_secondary()),
+        )
+        .wrap(),
     );
     ui.add_space(8.0);
 
-    // A scan re-walks the same projects, so the previous result stays visible but is not
-    // selectable while the new run is in flight.
     if !state.is_scanning && !state.artifacts.is_empty() {
         let selected_bytes: u64 = state
             .artifacts
@@ -117,7 +139,8 @@ pub fn render_project_purge_view(
                 .collect();
             action = ProjectPurgeAction::StagePurge(artifacts);
         }
-        ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
             if ui.button(t("Select All")).clicked() {
                 state.selected_paths = state
                     .artifacts
@@ -134,14 +157,25 @@ pub fn render_project_purge_view(
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         if state.is_scanning {
-            empty_state(
+            rich_empty_state(
                 ui,
                 theme,
+                Icon::Purge,
+                accent,
                 t("Scanning project build artifacts..."),
+                t("Only generated artifacts with a valid project marker are shown."),
                 progress.is_none(),
             );
         } else if state.artifacts.is_empty() {
-            empty_state(ui, theme, t("No project build artifacts found."), false);
+            rich_empty_state(
+                ui,
+                theme,
+                Icon::Purge,
+                accent,
+                t("No project build artifacts found."),
+                "",
+                false,
+            );
         } else {
             for artifact in &state.artifacts {
                 let mut checked = state.selected_paths.contains(&artifact.path);
@@ -156,31 +190,46 @@ pub fn render_project_purge_view(
                         }
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} · {}",
-                                        artifact.project_name, artifact.name
-                                    ))
-                                    .strong()
-                                    .size(12.5),
-                                );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         trailing_label(
                                             ui,
                                             RichText::new(human_bytes(artifact.bytes))
-                                                .color(theme.accent())
+                                                .color(accent)
                                                 .strong(),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                badge_pill(
+                                                    ui,
+                                                    accent.gamma_multiply(0.16),
+                                                    accent,
+                                                    &artifact.name,
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&artifact.project_name)
+                                                            .strong()
+                                                            .size(12.5),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
                                         );
                                     },
                                 );
                             });
-                            ui.label(
-                                RichText::new(&artifact.path)
-                                    .size(10.5)
-                                    .color(theme.text_secondary()),
-                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&artifact.path)
+                                        .size(10.0)
+                                        .color(theme.text_secondary()),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&artifact.path);
                         });
                     });
                 });

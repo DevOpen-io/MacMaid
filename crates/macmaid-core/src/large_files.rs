@@ -1,10 +1,12 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use walkdir::WalkDir;
 
 use crate::cancellation::CancellationToken;
+use crate::config::Config;
 use crate::scan_utils::{is_excluded_directory, is_excluded_file, safe_user_scan_roots};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,8 +32,13 @@ impl LargeOldFileScanner {
     where
         F: FnMut(usize, &str),
     {
-        let cutoff =
-            older_than_days.map(|days| SystemTime::now() - Duration::from_secs(days * 86400));
+        let Ok(protection_rules) = Config::default().load_protection_rules() else {
+            return Vec::new();
+        };
+        let uid = unsafe { libc::getuid() };
+        let cutoff = older_than_days.and_then(|days| {
+            SystemTime::now().checked_sub(Duration::from_secs(days.saturating_mul(86400)))
+        });
         let mut results = Vec::new();
         let mut scanned: usize = 0;
 
@@ -39,7 +46,10 @@ impl LargeOldFileScanner {
             let walker = WalkDir::new(root)
                 .follow_links(false)
                 .into_iter()
-                .filter_entry(|entry| !is_excluded_directory(entry.path()));
+                .filter_entry(|entry| {
+                    entry.depth() == 0
+                        || (!entry.file_type().is_symlink() && !is_excluded_directory(entry.path()))
+                });
             for entry in walker.filter_map(Result::ok) {
                 if cancellation.is_some_and(CancellationToken::is_cancelled) {
                     return Vec::new();
@@ -52,7 +62,13 @@ impl LargeOldFileScanner {
                 let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
                     continue;
                 };
-                if !meta.is_file() || is_excluded_file(entry.path()) || meta.len() < min_size {
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || meta.uid() != uid
+                    || is_excluded_file(entry.path())
+                    || meta.len() < min_size
+                    || protection_rules.protects_checked(entry.path())
+                {
                     continue;
                 }
                 let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);

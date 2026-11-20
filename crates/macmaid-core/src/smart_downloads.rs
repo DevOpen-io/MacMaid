@@ -1,9 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::time::{Duration, SystemTime};
 
 use crate::cancellation::CancellationToken;
-use crate::safety::dirs_home;
+use crate::config::Config;
+use crate::safety::{dirs_home, require_utf8_trash_target, PathSafety};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,12 +34,22 @@ impl SmartDownloadsScanner {
         older_than_days: u64,
         cancellation: Option<&CancellationToken>,
     ) -> SmartDownloadsReport {
+        let Ok(protection_rules) = Config::default().load_protection_rules() else {
+            return SmartDownloadsReport::default();
+        };
         let home = match dirs_home() {
             Some(h) => h,
             None => return SmartDownloadsReport::default(),
         };
         let downloads = home.join("Downloads");
-        if !downloads.exists() {
+        let uid = unsafe { libc::getuid() };
+        if PathSafety::reject_symlink_ancestors(&downloads).is_err() {
+            return SmartDownloadsReport::default();
+        }
+        let Ok(dir_meta) = std::fs::symlink_metadata(&downloads) else {
+            return SmartDownloadsReport::default();
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() || dir_meta.uid() != uid {
             return SmartDownloadsReport::default();
         }
 
@@ -53,12 +65,19 @@ impl SmartDownloadsScanner {
                 }
 
                 let path = entry.path();
+                if require_utf8_trash_target(&path).is_err() {
+                    continue;
+                }
                 let name = entry.file_name().to_string_lossy().to_string();
                 let meta = match std::fs::symlink_metadata(&path) {
                     Ok(meta) => meta,
                     Err(_) => continue,
                 };
-                if meta.file_type().is_symlink() || !meta.is_file() {
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || meta.uid() != uid
+                    || protection_rules.protects_checked(&path)
+                {
                     continue;
                 }
 

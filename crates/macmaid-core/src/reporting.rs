@@ -130,30 +130,49 @@ impl Default for AuditLogger {
 
 impl AuditLogger {
     pub fn ensure_audit_safe(&self) -> Result<(), PathSafetyError> {
+        use std::os::unix::fs::PermissionsExt;
+
         let uid = unsafe { libc::getuid() };
         PathSafety::reject_symlink_ancestors(&self.log_dir)?;
-        if !self.log_dir.exists() {
-            fs::create_dir(&self.log_dir)
-                .map_err(|_| PathSafetyError::TargetUnavailable(self.log_dir.clone()))?;
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.log_dir, fs::Permissions::from_mode(0o700))
-                .map_err(|_| PathSafetyError::TargetUnavailable(self.log_dir.clone()))?;
-        }
-
-        let dir_meta = fs::symlink_metadata(&self.log_dir)
-            .map_err(|_| PathSafetyError::TargetUnavailable(self.log_dir.clone()))?;
-        if dir_meta.file_type().is_symlink() || dir_meta.uid() != uid {
-            return Err(PathSafetyError::NotOwnedByCurrentUser(self.log_dir.clone()));
+        match fs::symlink_metadata(&self.log_dir) {
+            Ok(dir_meta) => {
+                if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() || dir_meta.uid() != uid
+                {
+                    return Err(PathSafetyError::NotOwnedByCurrentUser(self.log_dir.clone()));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&self.log_dir)
+                    .map_err(|_| PathSafetyError::TargetUnavailable(self.log_dir.clone()))?;
+                fs::set_permissions(&self.log_dir, fs::Permissions::from_mode(0o700))
+                    .map_err(|_| PathSafetyError::TargetUnavailable(self.log_dir.clone()))?;
+                let dir_meta = fs::symlink_metadata(&self.log_dir)
+                    .map_err(|_| PathSafetyError::TargetUnavailable(self.log_dir.clone()))?;
+                if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() || dir_meta.uid() != uid
+                {
+                    return Err(PathSafetyError::NotOwnedByCurrentUser(self.log_dir.clone()));
+                }
+            }
+            Err(_) => {
+                return Err(PathSafetyError::TargetUnavailable(self.log_dir.clone()));
+            }
         }
         PathSafety::reject_symlink_ancestors(&self.log_dir)?;
 
-        if self.log_file.exists() {
-            let file_meta = fs::symlink_metadata(&self.log_file)
-                .map_err(|_| PathSafetyError::TargetUnavailable(self.log_file.clone()))?;
-            if file_meta.file_type().is_symlink() || file_meta.uid() != uid {
-                return Err(PathSafetyError::NotOwnedByCurrentUser(
-                    self.log_file.clone(),
-                ));
+        match fs::symlink_metadata(&self.log_file) {
+            Ok(file_meta) => {
+                if file_meta.file_type().is_symlink()
+                    || !file_meta.is_file()
+                    || file_meta.uid() != uid
+                {
+                    return Err(PathSafetyError::NotOwnedByCurrentUser(
+                        self.log_file.clone(),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(PathSafetyError::TargetUnavailable(self.log_file.clone()));
             }
         }
 

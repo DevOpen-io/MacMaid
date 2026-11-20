@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use sysinfo::{ProcessesToUpdate, System};
 
 use crate::safety::{dirs_home, PathSafety, PathSafetyError};
 use crate::system::size_of;
@@ -42,6 +43,8 @@ pub struct BrowserProfileReport {
     pub persistent_bytes: u64,
     pub cache_paths: Vec<BrowserCachePath>,
     pub persistent_paths: Vec<String>,
+    #[serde(default)]
+    pub is_running: bool,
 }
 
 impl BrowserProfileReport {
@@ -57,39 +60,81 @@ impl BrowserStorageInspector {
         let Some(home) = dirs_home() else {
             return Vec::new();
         };
+        let mut system = System::new();
+        system.refresh_processes(ProcessesToUpdate::All, true);
         let mut reports = Vec::new();
 
         let chromium = [
             (
                 "Google Chrome",
+                "Google Chrome",
                 home.join("Library/Application Support/Google/Chrome"),
             ),
             (
                 "Brave",
+                "Brave Browser",
                 home.join("Library/Application Support/BraveSoftware/Brave-Browser"),
             ),
             (
+                "Microsoft Edge",
                 "Microsoft Edge",
                 home.join("Library/Application Support/Microsoft Edge"),
             ),
             (
                 "Chromium",
+                "Chromium",
                 home.join("Library/Application Support/Chromium"),
             ),
         ];
-        for (browser, root) in chromium {
+        for (browser, process_name, root) in chromium {
             if root.is_dir() {
-                reports.extend(inspect_chromium(browser, &root));
+                let running = browser_process_running(&system, process_name, process_name);
+                reports.extend(inspect_chromium(browser, &root, running));
             }
         }
 
-        reports.extend(inspect_safari(&home));
-        reports.extend(inspect_firefox(&home));
+        let safari_running = browser_process_running(&system, "Safari", "Safari");
+        reports.extend(inspect_safari(&home, safari_running));
+        let firefox_running = browser_process_running(&system, "Firefox", "firefox");
+        reports.extend(inspect_firefox(&home, firefox_running));
 
         reports.sort_by_key(|report| {
             std::cmp::Reverse(report.cache_bytes.saturating_add(report.persistent_bytes))
         });
         reports
+    }
+
+    pub fn browser_process_for_cache_path(path: &Path) -> Option<&'static str> {
+        let home = dirs_home().and_then(|h| PathSafety::lexical(h).ok())?;
+        let norm = PathSafety::lexical(path).ok()?;
+        let mappings = [
+            (
+                home.join("Library/Application Support/Google/Chrome"),
+                "Google Chrome",
+            ),
+            (
+                home.join("Library/Application Support/BraveSoftware/Brave-Browser"),
+                "Brave Browser",
+            ),
+            (
+                home.join("Library/Application Support/Microsoft Edge"),
+                "Microsoft Edge",
+            ),
+            (
+                home.join("Library/Application Support/Chromium"),
+                "Chromium",
+            ),
+            (
+                home.join("Library/Containers/com.apple.Safari/Data/Library/Caches"),
+                "Safari",
+            ),
+            (home.join("Library/Caches/com.apple.Safari"), "Safari"),
+            (home.join("Library/Caches/Firefox/Profiles"), "Firefox"),
+        ];
+        mappings
+            .into_iter()
+            .find(|(root, _)| norm.starts_with(root))
+            .map(|(_, app)| app)
     }
 
     pub fn validate_cache_path(raw: &Path) -> Result<PathBuf, PathSafetyError> {
@@ -124,7 +169,7 @@ impl BrowserStorageInspector {
     }
 }
 
-fn inspect_chromium(browser: &str, root: &Path) -> Vec<BrowserProfileReport> {
+fn inspect_chromium(browser: &str, root: &Path, is_running: bool) -> Vec<BrowserProfileReport> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
@@ -172,12 +217,13 @@ fn inspect_chromium(browser: &str, root: &Path) -> Vec<BrowserProfileReport> {
             persistent_bytes,
             cache_paths: cache_entries,
             persistent_paths: to_strings(persistent_paths),
+            is_running,
         });
     }
     reports
 }
 
-fn inspect_safari(home: &Path) -> Vec<BrowserProfileReport> {
+fn inspect_safari(home: &Path, is_running: bool) -> Vec<BrowserProfileReport> {
     let cache_roots = [
         home.join("Library/Containers/com.apple.Safari/Data/Library/Caches"),
         home.join("Library/Caches/com.apple.Safari"),
@@ -204,38 +250,78 @@ fn inspect_safari(home: &Path) -> Vec<BrowserProfileReport> {
             .sum(),
         cache_paths,
         persistent_paths: to_strings(persistent_roots),
+        is_running,
     }])
 }
 
-fn inspect_firefox(home: &Path) -> Vec<BrowserProfileReport> {
+fn inspect_firefox(home: &Path, is_running: bool) -> Vec<BrowserProfileReport> {
     let root = home.join("Library/Caches/Firefox/Profiles");
+    let support_root = home.join("Library/Application Support/Firefox/Profiles");
     let Ok(entries) = fs::read_dir(&root) else {
         return Vec::new();
     };
+    const FIREFOX_PERSISTENT_LEAVES: &[&str] = &[
+        "cookies.sqlite",
+        "places.sqlite",
+        "logins.json",
+        "key4.db",
+        "formhistory.sqlite",
+        "storage",
+        "sessionstore-backups",
+        "sessionstore.jsonlz4",
+    ];
     let mut reports = Vec::new();
     for entry in entries.flatten() {
         let profile_dir = entry.path();
         if !profile_dir.is_dir() || is_symlink(&profile_dir) {
             continue;
         }
+        let profile_name = entry.file_name().to_string_lossy().to_string();
         let caches = ["cache2", "startupCache", "shader-cache"]
             .into_iter()
             .map(|leaf| profile_dir.join(leaf))
             .filter(|path| path.is_dir() && !is_symlink(path))
             .collect::<Vec<_>>();
-        if caches.is_empty() {
+        let support_profile = support_root.join(&profile_name);
+        let persistent = if support_profile.is_dir() && !is_symlink(&support_profile) {
+            FIREFOX_PERSISTENT_LEAVES
+                .iter()
+                .map(|leaf| support_profile.join(leaf))
+                .filter(|path| {
+                    fs::symlink_metadata(path)
+                        .map(|m| !m.file_type().is_symlink())
+                        .unwrap_or(false)
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        if caches.is_empty() && persistent.is_empty() {
             continue;
         }
         reports.push(BrowserProfileReport {
             browser: "Firefox".into(),
-            profile: entry.file_name().to_string_lossy().to_string(),
+            profile: profile_name,
             cache_bytes: caches.iter().map(|path| size_of(path, None)).sum(),
-            persistent_bytes: 0,
+            persistent_bytes: persistent.iter().map(|path| size_of(path, None)).sum(),
             cache_paths: to_cache_entries(caches),
-            persistent_paths: Vec::new(),
+            persistent_paths: to_strings(persistent),
+            is_running,
         });
     }
     reports
+}
+
+fn browser_process_running(system: &System, app_bundle_name: &str, process_name: &str) -> bool {
+    let bundle_marker = format!("/{app_bundle_name}.app/Contents/");
+    system.processes().values().any(|proc_| {
+        let name = proc_.name().to_string_lossy();
+        let exe = proc_
+            .exe()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        name.eq_ignore_ascii_case(process_name) || exe.contains(&bundle_marker)
+    })
 }
 
 fn valid_chromium_profile(name: &str) -> bool {

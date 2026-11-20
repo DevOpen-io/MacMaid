@@ -8,12 +8,14 @@
 use macmaid_core::analyzer::{
     DirectoryEntry, DirectoryListing, EntryMeasurement, MeasurementState,
 };
+use macmaid_core::operations::RemovedEntryRecord;
 use macmaid_gui::treemap_cache::{
     listing_from_directory, TreemapListing, TreemapSessionCache, TreemapStoreOutcome,
     TREEMAP_CACHE_CAPACITY, TREEMAP_MAX_LISTING_NODES, TREEMAP_MAX_RETAINED_NODES,
 };
 use macmaid_gui::treemap_layout::{TreemapCategory, TreemapRect};
 use macmaid_gui::views::treemap::{TreemapListingPolicy, TreemapScanDecision, TreemapViewState};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -917,4 +919,454 @@ fn a_cached_zero_directory_is_reused_so_opening_it_never_needs_another_walk() {
         .items
         .iter()
         .any(|entry| entry.is_dir && entry.bytes == 0));
+}
+
+#[test]
+fn removing_a_cached_entry_updates_parent_and_ancestors_without_rescanning() {
+    let mut cache = TreemapSessionCache::default();
+    let home = PathBuf::from(HOME);
+    let downloads = dir("Downloads");
+    let pictures = dir("Pictures");
+    let trash = dir(".Trash");
+    let target = dir("Downloads/Huge.dmg");
+
+    let home_listing = TreemapListing::from_parts(
+        vec![
+            DirectoryEntry {
+                name: "Downloads".into(),
+                path: downloads.clone(),
+                bytes: 10_000,
+                is_dir: true,
+                state: MeasurementState::Complete,
+            },
+            DirectoryEntry {
+                name: ".Trash".into(),
+                path: trash.clone(),
+                bytes: 500,
+                is_dir: true,
+                state: MeasurementState::Complete,
+            },
+        ],
+        Vec::new(),
+        true,
+    );
+    let downloads_listing = TreemapListing::from_parts(
+        vec![
+            DirectoryEntry {
+                name: "Huge.dmg".into(),
+                path: target.clone(),
+                bytes: 4_000,
+                is_dir: false,
+                state: MeasurementState::Complete,
+            },
+            DirectoryEntry {
+                name: "Keep.iso".into(),
+                path: dir("Downloads/Keep.iso"),
+                bytes: 6_000,
+                is_dir: false,
+                state: MeasurementState::Complete,
+            },
+        ],
+        Vec::new(),
+        true,
+    );
+    let pictures_listing = listing(&[("Vacation", 2_000)]);
+    let trash_listing = TreemapListing::from_parts(
+        vec![DirectoryEntry {
+            name: "Old.zip".into(),
+            path: dir(".Trash/Old.zip"),
+            bytes: 500,
+            is_dir: false,
+            state: MeasurementState::Complete,
+        }],
+        Vec::new(),
+        true,
+    );
+
+    let epoch0 = cache.epoch();
+    assert_eq!(
+        cache.store_walk(epoch0, home.clone(), home_listing),
+        TreemapStoreOutcome::Retained
+    );
+    assert_eq!(
+        cache.store_walk(epoch0, downloads.clone(), downloads_listing),
+        TreemapStoreOutcome::Retained
+    );
+    assert_eq!(
+        cache.store_walk(epoch0, pictures.clone(), pictures_listing),
+        TreemapStoreOutcome::Retained
+    );
+    assert_eq!(
+        cache.store_walk(epoch0, trash.clone(), trash_listing),
+        TreemapStoreOutcome::Retained
+    );
+
+    let resolved = cache.apply_removed_entries(
+        &[RemovedEntryRecord {
+            path: target.clone(),
+            bytes: 4_000,
+            moved_to_trash: true,
+        }],
+        Some(&trash),
+        &HashMap::new(),
+    );
+
+    assert_ne!(cache.epoch(), epoch0, "patching must still bump the epoch");
+    assert_eq!(resolved.get(&target), Some(&Some(4_000)));
+
+    let updated_downloads = cache
+        .get(&downloads)
+        .expect("direct parent stays cached without the removed item");
+    assert_eq!(updated_downloads.len(), 1);
+    assert_eq!(updated_downloads[0].name, "Keep.iso");
+
+    let updated_home = cache
+        .get(&home)
+        .expect("ancestor listing updates child + .Trash bytes");
+    assert_eq!(
+        updated_home
+            .iter()
+            .find(|e| e.path == downloads)
+            .expect("Downloads")
+            .bytes,
+        6_000
+    );
+    assert_eq!(
+        updated_home
+            .iter()
+            .find(|e| e.path == trash)
+            .expect(".Trash")
+            .bytes,
+        4_500
+    );
+
+    assert!(
+        cache.get(&pictures).is_some(),
+        "unrelated sibling directory must remain cached"
+    );
+    assert!(
+        cache.get(&trash).is_none(),
+        "a cached .Trash listing must be evicted after receiving a trashed item"
+    );
+    // Home (2) + Downloads (1) + Pictures (1) = 4 retained nodes.
+    assert_eq!(cache.retained_nodes(), 4);
+}
+
+#[test]
+fn removing_a_directory_evicts_cached_descendants_and_updates_parent() {
+    let mut cache = TreemapSessionCache::default();
+    let downloads = dir("Downloads");
+    let old_dir = dir("Downloads/OldDir");
+    let sub_dir = dir("Downloads/OldDir/Sub");
+
+    let epoch = cache.epoch();
+    let _ = cache.store_walk(
+        epoch,
+        downloads.clone(),
+        TreemapListing::from_parts(
+            vec![
+                DirectoryEntry {
+                    name: "OldDir".into(),
+                    path: old_dir.clone(),
+                    bytes: 3_000,
+                    is_dir: true,
+                    state: MeasurementState::Complete,
+                },
+                DirectoryEntry {
+                    name: "Other".into(),
+                    path: dir("Downloads/Other"),
+                    bytes: 1_000,
+                    is_dir: false,
+                    state: MeasurementState::Complete,
+                },
+            ],
+            Vec::new(),
+            true,
+        ),
+    );
+    let _ = cache.store_walk(
+        epoch,
+        old_dir.clone(),
+        TreemapListing::from_parts(
+            vec![DirectoryEntry {
+                name: "Sub".into(),
+                path: sub_dir.clone(),
+                bytes: 3_000,
+                is_dir: true,
+                state: MeasurementState::Complete,
+            }],
+            Vec::new(),
+            true,
+        ),
+    );
+    let _ = cache.store_walk(
+        epoch,
+        sub_dir.clone(),
+        TreemapListing::from_parts(
+            vec![DirectoryEntry {
+                name: "blob.bin".into(),
+                path: dir("Downloads/OldDir/Sub/blob.bin"),
+                bytes: 3_000,
+                is_dir: false,
+                state: MeasurementState::Complete,
+            }],
+            Vec::new(),
+            true,
+        ),
+    );
+
+    cache.apply_removed_entries(
+        &[RemovedEntryRecord {
+            path: old_dir.clone(),
+            bytes: 3_000,
+            moved_to_trash: true,
+        }],
+        Some(&dir(".Trash")),
+        &HashMap::new(),
+    );
+
+    assert!(cache.get(&old_dir).is_none());
+    assert!(cache.get(&sub_dir).is_none());
+    let updated_downloads = cache.get(&downloads).expect("parent stays cached");
+    assert_eq!(updated_downloads.len(), 1);
+    assert_eq!(updated_downloads[0].name, "Other");
+    assert_eq!(cache.retained_nodes(), 1);
+}
+
+#[test]
+fn removing_directly_inside_home_updates_trash_sibling_and_fails_closed_if_trash_missing() {
+    let mut cache = TreemapSessionCache::default();
+    let home = PathBuf::from(HOME);
+    let trash = dir(".Trash");
+    let target = dir("RootDump.tar");
+
+    // Case 1: .Trash is Complete in Home -> target removed, .Trash incremented.
+    let epoch = cache.epoch();
+    let _ = cache.store_walk(
+        epoch,
+        home.clone(),
+        TreemapListing::from_parts(
+            vec![
+                DirectoryEntry {
+                    name: "RootDump.tar".into(),
+                    path: target.clone(),
+                    bytes: 2_000,
+                    is_dir: false,
+                    state: MeasurementState::Complete,
+                },
+                DirectoryEntry {
+                    name: ".Trash".into(),
+                    path: trash.clone(),
+                    bytes: 100,
+                    is_dir: true,
+                    state: MeasurementState::Complete,
+                },
+            ],
+            Vec::new(),
+            true,
+        ),
+    );
+    cache.apply_removed_entries(
+        &[RemovedEntryRecord {
+            path: target.clone(),
+            bytes: 2_000,
+            moved_to_trash: true,
+        }],
+        Some(&trash),
+        &HashMap::new(),
+    );
+    let patched = cache.get(&home).expect("home remains cached");
+    assert_eq!(patched.len(), 1);
+    assert_eq!(patched[0].path, trash);
+    assert_eq!(patched[0].bytes, 2_100);
+
+    // Case 2: .Trash is Unavailable -> target removed, .Trash stays Unavailable without eviction.
+    let _ = cache.store_walk(
+        cache.epoch(),
+        home.clone(),
+        TreemapListing::from_parts(
+            vec![
+                DirectoryEntry {
+                    name: "RootDump.tar".into(),
+                    path: target.clone(),
+                    bytes: 2_000,
+                    is_dir: false,
+                    state: MeasurementState::Complete,
+                },
+                DirectoryEntry {
+                    name: ".Trash".into(),
+                    path: trash.clone(),
+                    bytes: 0,
+                    is_dir: true,
+                    state: MeasurementState::Unavailable,
+                },
+            ],
+            Vec::new(),
+            true,
+        ),
+    );
+    cache.apply_removed_entries(
+        &[RemovedEntryRecord {
+            path: target.clone(),
+            bytes: 2_000,
+            moved_to_trash: true,
+        }],
+        Some(&trash),
+        &HashMap::new(),
+    );
+    let patched = cache.get(&home).expect("home remains cached");
+    assert_eq!(patched.len(), 1);
+    assert_eq!(patched[0].state, MeasurementState::Unavailable);
+
+    // Case 3: .Trash does not exist in Home listing -> fails closed and evicts Home.
+    let _ = cache.store_walk(
+        cache.epoch(),
+        home.clone(),
+        TreemapListing::from_parts(
+            vec![DirectoryEntry {
+                name: "RootDump.tar".into(),
+                path: target.clone(),
+                bytes: 2_000,
+                is_dir: false,
+                state: MeasurementState::Complete,
+            }],
+            Vec::new(),
+            true,
+        ),
+    );
+    cache.apply_removed_entries(
+        &[RemovedEntryRecord {
+            path: target,
+            bytes: 2_000,
+            moved_to_trash: true,
+        }],
+        Some(&trash),
+        &HashMap::new(),
+    );
+    assert!(cache.get(&home).is_none());
+}
+
+#[test]
+fn removing_a_partial_or_unmatched_entry_fails_closed_by_evicting() {
+    let mut cache = TreemapSessionCache::default();
+    let home = PathBuf::from(HOME);
+    let downloads = dir("Downloads");
+    let unrelated = dir("Movies");
+    let target = dir("Downloads/PartialFolder");
+
+    let epoch = cache.epoch();
+    let _ = cache.store_walk(
+        epoch,
+        home.clone(),
+        TreemapListing::from_parts(
+            vec![
+                DirectoryEntry {
+                    name: "Downloads".into(),
+                    path: downloads.clone(),
+                    bytes: 5_000,
+                    is_dir: true,
+                    state: MeasurementState::Complete,
+                },
+                DirectoryEntry {
+                    name: ".Trash".into(),
+                    path: dir(".Trash"),
+                    bytes: 0,
+                    is_dir: true,
+                    state: MeasurementState::Complete,
+                },
+            ],
+            Vec::new(),
+            true,
+        ),
+    );
+    let _ = cache.store_walk(
+        epoch,
+        downloads.clone(),
+        TreemapListing::from_parts(
+            vec![DirectoryEntry {
+                name: "PartialFolder".into(),
+                path: target.clone(),
+                bytes: 5_000,
+                is_dir: true,
+                state: MeasurementState::Partial,
+            }],
+            vec!["unreadable child".into()],
+            true,
+        ),
+    );
+    let _ = cache.store_walk(epoch, unrelated.clone(), listing(&[("Film.mp4", 9_000)]));
+
+    cache.apply_removed_entries(
+        &[RemovedEntryRecord {
+            path: target,
+            bytes: 5_000,
+            moved_to_trash: true,
+        }],
+        Some(&dir(".Trash")),
+        &HashMap::new(),
+    );
+
+    assert!(
+        cache.get(&downloads).is_none(),
+        "removing a Partial entry must evict its parent listing instead of leaving stale issues"
+    );
+    assert!(
+        cache.get(&home).is_none(),
+        "ancestors must evict when the direct parent listing could not resolve exact bytes"
+    );
+    assert!(
+        cache.get(&unrelated).is_some(),
+        "unrelated cached listings must remain intact"
+    );
+}
+
+#[test]
+fn canvas_patch_removes_entry_clears_selection_and_avoids_rescan() {
+    let downloads = dir("Downloads");
+    let target = dir("Downloads/Installers");
+    let mut canvas = canvas_at(&downloads);
+    canvas.breadcrumbs = vec![PathBuf::from(HOME), downloads.clone()];
+    let walked = TreemapListing::from_parts(
+        vec![
+            DirectoryEntry {
+                name: "Installers".into(),
+                path: target.clone(),
+                bytes: 4_000,
+                is_dir: true,
+                state: MeasurementState::Complete,
+            },
+            DirectoryEntry {
+                name: "Notes.txt".into(),
+                path: dir("Downloads/Notes.txt"),
+                bytes: 1_000,
+                is_dir: false,
+                state: MeasurementState::Complete,
+            },
+        ],
+        Vec::new(),
+        true,
+    );
+    assert!(canvas.adopt_listing(&downloads, walked));
+    canvas.hovered_item = Some(hovered_item());
+    canvas.pinned_item = Some(pinned());
+
+    let mut resolved = HashMap::new();
+    resolved.insert(target.clone(), Some(4_000));
+    let stayed_valid = canvas.apply_removed_entries(
+        &[RemovedEntryRecord {
+            path: target,
+            bytes: 4_000,
+            moved_to_trash: true,
+        }],
+        Some(&dir(".Trash")),
+        &resolved,
+    );
+
+    assert!(stayed_valid);
+    assert!(canvas.has_scanned);
+    assert!(!canvas.pending_refresh);
+    assert!(canvas.hovered_item.is_none());
+    assert!(canvas.pinned_item.is_none());
+    assert_eq!(canvas.items.len(), 1);
+    assert_eq!(canvas.items[0].name, "Notes.txt");
 }

@@ -356,3 +356,58 @@ fn the_reviewed_trash_boundary_refuses_a_non_utf8_target_before_anything_moves()
         "a refused Trash move must not create a Trash destination"
     );
 }
+
+#[test]
+fn analyzer_trash_execution_records_verified_removed_entries() {
+    const TEST_NAME: &str = "analyzer_trash_execution_records_verified_removed_entries";
+    if !isolated_home::run_in_child(TEST_NAME) {
+        return;
+    }
+
+    let home = isolated_home::home();
+    let docs = home.join("Documents");
+    fs::create_dir_all(&docs).expect("documents");
+    fs::create_dir_all(home.join(".Trash")).expect("trash");
+
+    let target = docs.join("disposable-bundle.bin");
+    fs::write(&target, vec![7u8; 32 * 1024]).expect("target file");
+    let vanished = docs.join("vanished-after-stage.bin");
+    fs::write(&vanished, vec![9u8; 8 * 1024]).expect("vanished file");
+
+    let audit_root = tempfile::Builder::new()
+        .prefix(".macmaid-op-removed-")
+        .tempdir_in(&home)
+        .expect("audit fixture");
+    let config = Config {
+        config_dir: audit_root.path().join("config"),
+        whitelist_path: audit_root.path().join("config/whitelist"),
+        settings_path: audit_root.path().join("config/settings.json"),
+    };
+    let log_dir = audit_root.path().join("logs");
+    let logger = AuditLogger {
+        log_file: log_dir.join("operations.jsonl"),
+        log_dir,
+    };
+    let service = OperationService::with_cleaner(Cleaner {
+        config,
+        safety: PathSafety::default(),
+        logger,
+    });
+
+    let staged = service
+        .stage_trash(
+            TrashSource::Analyzer,
+            vec![target.clone(), vanished.clone()],
+        )
+        .expect("stage analyzer trash");
+    // Remove one file after staging so execution sees 1 success and 1 failure.
+    fs::remove_file(&vanished).expect("remove vanished before execute");
+
+    let report = service.execute(staged, true).expect("execute report");
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.removed_entries.len(), 1);
+    assert_eq!(report.removed_entries[0].path, target);
+    assert!(report.removed_entries[0].bytes > 0);
+    assert!(report.removed_entries[0].moved_to_trash);
+    assert!(!target.exists());
+}

@@ -1,8 +1,10 @@
-use crate::icons::{icon, Icon};
+use crate::icons::Icon;
 use crate::scan_progress::ActiveScan;
 use crate::theme::ThemeMode;
+use crate::views::sidebar::NavTab;
 use crate::views::widgets::{
-    card_frame, empty_state, page_header, scan_progress_indicator, selection_button, summary_bar,
+    badge_pill, card_frame, page_header_with_icon, rich_empty_state, safety_assurance_strip,
+    scan_progress_indicator, selection_button, summary_bar,
 };
 use eframe::egui::{self, RichText};
 use macmaid_core::duplicates::DuplicateGroup;
@@ -75,10 +77,12 @@ pub fn render_duplicates_view(
 ) -> DuplicateAction {
     let mut action = DuplicateAction::None;
     let t = |key| translate(key, language);
+    let accent = NavTab::DuplicateFinder.accent_color(theme);
 
-    if page_header(
+    if page_header_with_icon(
         ui,
         theme,
+        NavTab::DuplicateFinder,
         t("Duplicate Finder"),
         t("At least one copy in every group is preserved."),
         t("Find Duplicates"),
@@ -92,6 +96,21 @@ pub fn render_duplicates_view(
 
     scan_progress_indicator(ui, theme, progress, language);
     ui.add_space(8.0);
+    safety_assurance_strip(
+        ui,
+        theme,
+        &[
+            (Icon::CheckCircle, accent, t("Size-First BLAKE3 Hashing")),
+            (
+                Icon::Shield,
+                theme.success(),
+                t("Always Keeps At Least One Copy"),
+            ),
+            (Icon::Trash, theme.teal(), t("Trash Recovery Available")),
+        ],
+    );
+    ui.add_space(8.0);
+
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(format!("{}:", t("Min Size"))).strong());
         for (bytes, key) in [
@@ -154,7 +173,8 @@ pub fn render_duplicates_view(
                 selected,
             };
         }
-        ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
             if ui.button(t("Select Duplicates (Auto)")).clicked() {
                 state.selected_paths.clear();
                 for group in &state.groups {
@@ -179,64 +199,98 @@ pub fn render_duplicates_view(
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         if state.is_scanning {
-            empty_state(
+            rich_empty_state(
                 ui,
                 theme,
+                Icon::Duplicates,
+                accent,
                 t("Scanning duplicate files..."),
+                t("At least one copy in every group is preserved."),
                 progress.is_none(),
             );
         } else if state.groups.is_empty() {
-            empty_state(ui, theme, t("No duplicates found."), false);
+            rich_empty_state(
+                ui,
+                theme,
+                Icon::Duplicates,
+                accent,
+                t("No duplicates found."),
+                "",
+                false,
+            );
         } else {
             for (index, group) in state.groups.iter().enumerate() {
-                card_frame(theme, 10).show(ui, |ui| {
+                let savings = group.files.len().saturating_sub(1) as u64 * group.size;
+                card_frame(theme, 11).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        icon(ui, Icon::Duplicates, theme.accent(), 17.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "#{} · {} · {} {}",
-                                index + 1,
-                                human_bytes(group.size),
-                                group.files.len(),
-                                t("files")
-                            ))
-                            .strong()
-                            .size(12.5),
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            badge_pill(
+                                ui,
+                                accent.gamma_multiply(0.16),
+                                accent,
+                                &format!("{}: {}", t("Reclaimable Savings"), human_bytes(savings)),
+                            );
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    crate::icons::icon(ui, Icon::Duplicates, accent, 16.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "#{} · {} · {} {}",
+                                                index + 1,
+                                                human_bytes(group.size),
+                                                group.files.len(),
+                                                t("files")
+                                            ))
+                                            .strong()
+                                            .size(12.5),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                        });
                     });
-                    ui.add_space(5.0);
+                    ui.add_space(6.0);
                     let group_has_selection = group
                         .files
                         .iter()
                         .any(|path| state.selected_paths.contains(path));
                     for path in &group.files {
                         let mut checked = state.selected_paths.contains(path);
-                        ui.horizontal(|ui| {
-                            if ui.checkbox(&mut checked, "").changed() {
-                                if checked {
-                                    state.selected_paths.insert(path.clone());
-                                } else {
-                                    state.selected_paths.remove(path);
-                                }
-                            }
-                            ui.label(
-                                RichText::new(copy_role_label(
-                                    checked,
-                                    group_has_selection,
-                                    language,
-                                ))
-                                .size(9.5)
-                                .color(if checked {
-                                    theme.text_secondary()
-                                } else {
-                                    theme.success()
-                                }),
-                            );
-                            ui.label(RichText::new(path).size(10.5));
-                        });
+                        let role_label = copy_role_label(checked, group_has_selection, language);
+                        let (role_bg, role_fg) = if checked {
+                            (theme.danger().gamma_multiply(0.15), theme.danger())
+                        } else if group_has_selection {
+                            (theme.success().gamma_multiply(0.16), theme.success())
+                        } else {
+                            (theme.surface_subtle(), theme.text_secondary())
+                        };
+                        egui::Frame::NONE
+                            .fill(theme.elevated_bg())
+                            .corner_radius(theme.corner_radius_sm())
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut checked, "").changed() {
+                                        if checked {
+                                            state.selected_paths.insert(path.clone());
+                                        } else {
+                                            state.selected_paths.remove(path);
+                                        }
+                                    }
+                                    badge_pill(ui, role_bg, role_fg, role_label);
+                                    ui.add(
+                                        egui::Label::new(RichText::new(path).size(10.5)).truncate(),
+                                    )
+                                    .on_hover_text(path);
+                                });
+                            });
+                        ui.add_space(3.0);
                     }
                 });
-                ui.add_space(5.0);
+                ui.add_space(6.0);
             }
         }
     });

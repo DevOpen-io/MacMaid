@@ -55,20 +55,32 @@ impl Default for Config {
 
 impl Config {
     pub fn ensure_config_dir(&self) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
         PathSafety::reject_symlink_ancestors(&self.config_dir)
             .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error.to_string()))?;
-        if !self.config_dir.exists() {
-            fs::create_dir_all(&self.config_dir)?;
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&self.config_dir, fs::Permissions::from_mode(0o700))?;
-        }
-        let meta = fs::symlink_metadata(&self.config_dir)?;
         let uid = unsafe { libc::getuid() };
-        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "config directory must be a user-owned real directory",
-            ));
+        match fs::symlink_metadata(&self.config_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "config directory must be a user-owned real directory",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(&self.config_dir)?;
+                fs::set_permissions(&self.config_dir, fs::Permissions::from_mode(0o700))?;
+                let meta = fs::symlink_metadata(&self.config_dir)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "config directory must be a user-owned real directory",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
         }
         PathSafety::reject_symlink_ancestors(&self.config_dir)
             .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error.to_string()))?;
@@ -143,6 +155,10 @@ impl Config {
         }
 
         Ok(rules)
+    }
+
+    pub fn load_protection_rules(&self) -> Result<ProtectionRules, PathSafetyError> {
+        Ok(ProtectionRules::new(&self.patterns(true)?))
     }
 
     pub fn is_protected(&self, path: &Path) -> Result<bool, PathSafetyError> {
@@ -289,7 +305,7 @@ impl Config {
 /// A recursive preflight checks every entry it finds, so the rules are expanded and the globs are
 /// compiled once instead of once per entry. Each rule keeps both the lexical path used for the
 /// exact/ancestor/descendant comparison and the compiled glob used for pattern matches.
-struct ProtectionRules {
+pub struct ProtectionRules {
     rules: Vec<ProtectionRule>,
 }
 
@@ -308,6 +324,13 @@ impl ProtectionRules {
         self.rules
             .iter()
             .any(|rule| rule.matches(path, path_text.as_ref()))
+    }
+
+    pub fn protects_checked(&self, path: &Path) -> bool {
+        let Ok(normalized) = PathSafety::lexical(path) else {
+            return true;
+        };
+        Config::is_internal_protected(&normalized) || self.protects(&normalized)
     }
 }
 

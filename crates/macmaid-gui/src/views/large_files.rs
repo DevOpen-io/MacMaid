@@ -1,7 +1,10 @@
+use crate::icons::Icon;
 use crate::scan_progress::ActiveScan;
 use crate::theme::ThemeMode;
+use crate::views::sidebar::NavTab;
 use crate::views::widgets::{
-    empty_state, page_header, scan_progress_indicator, selection_button, summary_bar,
+    card_frame, page_header_with_icon, rich_empty_state, safety_assurance_strip,
+    scan_progress_indicator, selection_button, summary_bar,
 };
 use eframe::egui::{self, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -55,10 +58,12 @@ pub fn render_large_files_view(
 ) -> LargeFilesAction {
     let mut action = LargeFilesAction::None;
     let t = |key| translate(key, language);
+    let accent = NavTab::LargeFiles.accent_color(theme);
 
-    if page_header(
+    if page_header_with_icon(
         ui,
         theme,
+        NavTab::LargeFiles,
         t("Large & Old Files"),
         t("Selected files are moved to Trash and remain recoverable."),
         t("Scan Large Files"),
@@ -72,31 +77,47 @@ pub fn render_large_files_view(
     }
     scan_progress_indicator(ui, theme, progress, language);
     ui.add_space(8.0);
+    safety_assurance_strip(
+        ui,
+        theme,
+        &[
+            (
+                Icon::Shield,
+                theme.success(),
+                t("Protected Bundles Excluded"),
+            ),
+            (Icon::Lock, accent, t("Whitelist Enforced")),
+            (Icon::Trash, theme.teal(), t("Trash-First Recovery")),
+        ],
+    );
+    ui.add_space(8.0);
 
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(format!("{}:", t("Min Size"))).strong());
-        for (bytes, label) in [
-            (100 * 1024 * 1024, "100 MB"),
-            (500 * 1024 * 1024, "500 MB"),
-            (1024 * 1024 * 1024, "1 GB"),
-            (5 * 1024 * 1024 * 1024, "5 GB"),
-        ] {
-            if selection_button(ui, theme, label, state.min_size_bytes == bytes) {
-                state.min_size_bytes = bytes;
+    card_frame(theme, 10).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("{}:", t("Min Size"))).strong());
+            for (bytes, label) in [
+                (100 * 1024 * 1024, "100 MB"),
+                (500 * 1024 * 1024, "500 MB"),
+                (1024 * 1024 * 1024, "1 GB"),
+                (5 * 1024 * 1024 * 1024, "5 GB"),
+            ] {
+                if selection_button(ui, theme, label, state.min_size_bytes == bytes) {
+                    state.min_size_bytes = bytes;
+                }
             }
-        }
-        ui.separator();
-        ui.label(RichText::new(format!("{}:", t("Age"))).strong());
-        for (days, label) in [
-            (None, t("Any Time")),
-            (Some(30), "30+"),
-            (Some(90), "90+"),
-            (Some(365), "365+"),
-        ] {
-            if selection_button(ui, theme, label, state.older_than_days == days) {
-                state.older_than_days = days;
+            ui.separator();
+            ui.label(RichText::new(format!("{}:", t("Age"))).strong());
+            for (days, label) in [
+                (None, t("Any Time")),
+                (Some(30), "30+"),
+                (Some(90), "90+"),
+                (Some(365), "365+"),
+            ] {
+                if selection_button(ui, theme, label, state.older_than_days == days) {
+                    state.older_than_days = days;
+                }
             }
-        }
+        });
     });
     ui.add_space(8.0);
 
@@ -125,7 +146,8 @@ pub fn render_large_files_view(
                 state.selected_paths.iter().map(PathBuf::from).collect(),
             );
         }
-        ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
             if ui.button(t("Select All")).clicked() {
                 state.selected_paths = state.files.iter().map(|file| file.path.clone()).collect();
             }
@@ -137,69 +159,86 @@ pub fn render_large_files_view(
     }
 
     if state.is_scanning {
-        empty_state(ui, theme, t("Scanning large files..."), progress.is_none());
+        rich_empty_state(
+            ui,
+            theme,
+            Icon::LargeFiles,
+            accent,
+            t("Scanning large files..."),
+            t("Selected files are moved to Trash and remain recoverable."),
+            progress.is_none(),
+        );
     } else if state.files.is_empty() {
-        empty_state(ui, theme, t("No large files found."), false);
+        rich_empty_state(
+            ui,
+            theme,
+            Icon::LargeFiles,
+            accent,
+            t("No large files found."),
+            "",
+            false,
+        );
     } else {
-        TableBuilder::new(ui)
-            .striped(true)
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::exact(26.0))
-            .column(Column::exact(180.0))
-            .column(Column::remainder().at_least(120.0))
-            .column(Column::exact(78.0))
-            .column(Column::exact(86.0))
-            .header(25.0, |mut header| {
-                header.col(|_| {});
-                for label in [t("Name"), t("Path"), t("Size"), t("Date")] {
-                    header.col(|ui| {
-                        ui.label(RichText::new(label).strong().size(11.0));
-                    });
-                }
-            })
-            .body(|body| {
-                body.rows(27.0, state.files.len(), |mut row| {
-                    let file = &state.files[row.index()];
-                    let mut checked = state.selected_paths.contains(&file.path);
-                    row.col(|ui| {
-                        if ui.checkbox(&mut checked, "").changed() {
-                            if checked {
-                                state.selected_paths.insert(file.path.clone());
-                            } else {
-                                state.selected_paths.remove(&file.path);
+        card_frame(theme, 10).show(ui, |ui| {
+            TableBuilder::new(ui)
+                .striped(true)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .column(Column::exact(26.0))
+                .column(Column::exact(180.0))
+                .column(Column::remainder().at_least(120.0))
+                .column(Column::exact(78.0))
+                .column(Column::exact(86.0))
+                .header(25.0, |mut header| {
+                    header.col(|_| {});
+                    for label in [t("Name"), t("Path"), t("Size"), t("Date")] {
+                        header.col(|ui| {
+                            ui.label(RichText::new(label).strong().size(11.0));
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(28.0, state.files.len(), |mut row| {
+                        let file = &state.files[row.index()];
+                        let mut checked = state.selected_paths.contains(&file.path);
+                        row.col(|ui| {
+                            if ui.checkbox(&mut checked, "").changed() {
+                                if checked {
+                                    state.selected_paths.insert(file.path.clone());
+                                } else {
+                                    state.selected_paths.remove(&file.path);
+                                }
                             }
-                        }
-                    });
-                    row.col(|ui| {
-                        ui.add(
-                            egui::Label::new(RichText::new(&file.name).strong().size(11.5))
-                                .truncate(),
-                        );
-                    });
-                    row.col(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&file.path)
-                                    .size(10.0)
-                                    .color(theme.text_secondary()),
+                        });
+                        row.col(|ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&file.name).strong().size(11.5))
+                                    .truncate(),
                             )
-                            .truncate(),
-                        );
-                    });
-                    row.col(|ui| {
-                        ui.label(
-                            RichText::new(human_bytes(file.size))
-                                .color(theme.accent())
-                                .strong(),
-                        );
-                    });
-                    row.col(|ui| {
-                        ui.label(
-                            RichText::new(&file.modified[..10.min(file.modified.len())]).size(10.0),
-                        );
+                            .on_hover_text(&file.name);
+                        });
+                        row.col(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&file.path)
+                                        .size(10.0)
+                                        .color(theme.text_secondary()),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&file.path);
+                        });
+                        row.col(|ui| {
+                            ui.label(RichText::new(human_bytes(file.size)).color(accent).strong());
+                        });
+                        row.col(|ui| {
+                            ui.label(
+                                RichText::new(&file.modified[..10.min(file.modified.len())])
+                                    .size(10.0),
+                            );
+                        });
                     });
                 });
-            });
+        });
     }
 
     action
