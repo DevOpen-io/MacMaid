@@ -18,8 +18,8 @@ permissions:
   contents: read
 
 jobs:
-  rust-check:
-    name: Rust Quality Gate & Tests
+  desktop-quality:
+    name: Desktop Quality Gate
     runs-on: macos-14
     steps:
       - name: Checkout
@@ -39,27 +39,15 @@ jobs:
       - name: Workspace Tests
         run: cargo test --workspace
 
-  build-desktop-app:
-    name: Native Desktop & CLI Build
-    runs-on: macos-14
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Build macOS Application Bundle & CLI
+      - name: Build macOS Application Bundle
         run: |
-          chmod +x scripts/build-macos-app.sh scripts/create-dmg.sh
+          chmod +x scripts/build-macos-app.sh
           ./scripts/build-macos-app.sh
 
-      - name: Smoke Test CLI
+      - name: Verify Application Bundle
         run: |
-          ./build/macos-app/cli/macmaid --version
-          ./build/macos-app/cli/macmaid doctor
-
-      - name: Smoke Test Desktop App Executable
-        run: |
-          file build/macos-app/MacMaid.app/Contents/MacOS/MacMaid
+          test -x build/macos-app/MacMaid.app/Contents/MacOS/MacMaid
           test -f build/macos-app/MacMaid.app/Contents/Info.plist
+          file build/macos-app/MacMaid.app/Contents/MacOS/MacMaid
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
+            build/macos-app/MacMaid.app/Contents/Info.plist | grep -qx 'io.devopen.macmaid'

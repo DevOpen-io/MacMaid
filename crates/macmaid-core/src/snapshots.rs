@@ -1,10 +1,9 @@
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
 use crate::cleaner::Cleaner;
+use crate::models::OperationResult;
 use crate::reporting::FreeSpaceProbe;
 use crate::system::run_command;
 
@@ -79,28 +78,31 @@ impl SnapshotManager {
         );
         let (observed, notes) = free_space.finish();
 
-        let audit = serde_json::json!({
-            "timestamp": Utc::now().to_rfc3339(),
-            "recordType": "snapshot_thin",
-            "action": "tmutil thinlocalsnapshots",
-            "command": ["/usr/bin/tmutil", "thinlocalsnapshots", "/", &requested_str, "4"],
-            "requestedReclaimBytes": bytes_to_free,
-            "estimatedReclaimedBytes": 0,
-            "observedFreeBytesDelta": observed,
-            "unknownReclaimCount": if res.succeeded() { 1 } else { 0 },
-            "result": if res.succeeded() { "success" } else { "failed" },
-            "output": res.stdout,
-            "error": res.stderr,
-            "measurementNotes": notes,
-        });
-
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&cleaner.logger.log_file)
-        {
-            let _ = writeln!(f, "{audit}");
+        let mut details = notes;
+        if !res.stdout.is_empty() {
+            details.push(res.stdout.clone());
         }
+        if !res.stderr.is_empty() {
+            details.push(res.stderr.clone());
+        }
+        let audit_result = OperationResult {
+            freed: 0,
+            failed: usize::from(!res.succeeded()),
+            skipped: 0,
+            details,
+            scanned_estimated_bytes: bytes_to_free,
+            processed_estimated_bytes: if res.succeeded() { bytes_to_free } else { 0 },
+            trash_moved_estimated_bytes: 0,
+            observed_free_bytes_delta: observed,
+            unknown_reclaim_count: usize::from(res.succeeded()),
+            measurement_notes: Vec::new(),
+        };
+        let _ = cleaner.logger.ensure_audit_safe();
+        let _ = cleaner.logger.log_summary(
+            "Time Machine snapshot thinning",
+            &audit_result,
+            &uuid::Uuid::new_v4().to_string(),
+        );
 
         Ok(SnapshotThinResult {
             success: res.succeeded(),

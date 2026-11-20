@@ -1,5 +1,8 @@
-use macmaid_core::analyzer::AnalyzerNode;
+use macmaid_core::analyzer::{compare_entries_for_display, DirectoryEntry, MeasurementState};
 use std::path::PathBuf;
+
+/// Most rectangles the canvas draws before clustering the tail into one aggregate node.
+pub const TREEMAP_MAX_RECTANGLES: usize = 400;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TreemapRect {
@@ -13,6 +16,9 @@ pub struct TreemapRect {
     pub h: f32,
     pub percentage: f64,
     pub category: TreemapCategory,
+    pub is_aggregate: bool,
+    /// How much of this entry's size the walk had measured when the rectangle was laid out.
+    pub state: MeasurementState,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -87,10 +93,11 @@ struct Rect {
     h: f32,
 }
 
-struct ItemToLayout<'a> {
-    node: &'a AnalyzerNode,
+struct ItemToLayout {
+    entry: DirectoryEntry,
     area: f32,
     percentage: f64,
+    is_aggregate: bool,
 }
 
 /// Computes a standard Squarified Treemap layout (Bruls, Huizing, van Wijk, 2000).
@@ -98,8 +105,13 @@ struct ItemToLayout<'a> {
 /// 1. Strict area proportionality: `rect.area / total_area == node.bytes / total_bytes`.
 /// 2. Bounded aspect ratios: rectangles are squarified row-by-row along the shortest container side.
 /// 3. 100% canvas coverage: no gaps, no overlaps, exact bounding box containment.
+///
+/// At most [`TREEMAP_MAX_RECTANGLES`] rectangles are produced, and only those rows are copied: the
+/// visible set is selected by index first, so repainting a wide directory never clones or sorts the
+/// whole listing. The tail beyond the budget is accounted into one aggregate rectangle without
+/// being ranked.
 pub fn compute_treemap_layout(
-    items: &[AnalyzerNode],
+    items: &[DirectoryEntry],
     bounds_x: f32,
     bounds_y: f32,
     bounds_w: f32,
@@ -116,26 +128,76 @@ pub fn compute_treemap_layout(
 
     let total_area = bounds_w * bounds_h;
 
-    // Filter items with positive bytes and sort descending
-    let mut sorted_items: Vec<ItemToLayout> = items
+    // A zero-byte row has no proportional area and stays reachable through the compact fallback
+    // list instead of being given an invented byte weight.
+    let mut visible = items
         .iter()
-        .filter(|it| it.bytes > 0)
-        .map(|it| {
-            let pct = (it.bytes as f64 / total_bytes as f64) * 100.0;
-            let area = (it.bytes as f64 / total_bytes as f64 * total_area as f64) as f32;
-            ItemToLayout {
-                node: it,
-                area,
-                percentage: pct,
-            }
-        })
-        .collect();
-
-    sorted_items.sort_by_key(|a| std::cmp::Reverse(a.node.bytes));
-
-    if sorted_items.is_empty() {
+        .enumerate()
+        .filter(|(_, item)| item.bytes > 0)
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let mut tail_count = 0usize;
+    let mut tail_bytes = 0u64;
+    let mut tail_unmeasured = false;
+    if visible.len() > TREEMAP_MAX_RECTANGLES {
+        // Choose the visible rows with the same measured-first order the canvas presents, so a large
+        // partial row cannot push a fully measured row into the aggregate.
+        let boundary = TREEMAP_MAX_RECTANGLES - 1;
+        visible.select_nth_unstable_by(boundary, |left, right| {
+            compare_entries_for_display(&items[*left], &items[*right])
+        });
+        for index in &visible[boundary..] {
+            let entry = &items[*index];
+            tail_count += 1;
+            tail_bytes = tail_bytes.saturating_add(entry.bytes);
+            tail_unmeasured |= entry.state != MeasurementState::Complete;
+        }
+        visible.truncate(boundary);
+    }
+    if visible.is_empty() {
         return Vec::new();
     }
+    visible.sort_by(|left, right| compare_entries_for_display(&items[*left], &items[*right]));
+
+    let mut sorted_items = visible
+        .into_iter()
+        .map(|index| {
+            let entry = &items[index];
+            ItemToLayout {
+                entry: entry.clone(),
+                area: (entry.bytes as f64 / total_bytes as f64 * total_area as f64) as f32,
+                percentage: entry.bytes as f64 / total_bytes as f64 * 100.0,
+                is_aggregate: false,
+            }
+        })
+        .collect::<Vec<_>>();
+
+    if tail_count > 0 {
+        let parent = sorted_items
+            .first()
+            .and_then(|item| item.entry.path.parent().map(PathBuf::from))
+            .unwrap_or_default();
+        sorted_items.push(ItemToLayout {
+            entry: DirectoryEntry {
+                name: format!("Other ({tail_count} items)"),
+                path: parent,
+                bytes: tail_bytes,
+                is_dir: false,
+                state: if tail_unmeasured {
+                    MeasurementState::Partial
+                } else {
+                    MeasurementState::Complete
+                },
+            },
+            area: (tail_bytes as f64 / total_bytes as f64 * total_area as f64) as f32,
+            percentage: tail_bytes as f64 / total_bytes as f64 * 100.0,
+            is_aggregate: true,
+        });
+    }
+
+    // Geometry is computed from the selected rows in descending byte order, which is the order
+    // squarify expects.
+    sorted_items.sort_by_key(|item| std::cmp::Reverse(item.entry.bytes));
 
     let mut out = Vec::with_capacity(sorted_items.len());
     let mut container = Rect {
@@ -211,16 +273,18 @@ fn layout_row(row: &[&ItemToLayout], container: &mut Rect, out: &mut Vec<Treemap
             };
 
             out.push(TreemapRect {
-                name: it.node.name.clone(),
-                path: PathBuf::from(&it.node.path),
-                bytes: it.node.bytes,
-                is_dir: it.node.is_dir,
+                name: it.entry.name.clone(),
+                path: it.entry.path.clone(),
+                bytes: it.entry.bytes,
+                is_dir: it.entry.is_dir,
                 x: container.x,
                 y: curr_y,
                 w: d,
                 h: item_h,
                 percentage: it.percentage,
-                category: TreemapCategory::from_path(&it.node.name, it.node.is_dir),
+                category: TreemapCategory::from_path(&it.entry.name, it.entry.is_dir),
+                is_aggregate: it.is_aggregate,
+                state: it.entry.state,
             });
             curr_y += item_h;
         }
@@ -238,16 +302,18 @@ fn layout_row(row: &[&ItemToLayout], container: &mut Rect, out: &mut Vec<Treemap
             };
 
             out.push(TreemapRect {
-                name: it.node.name.clone(),
-                path: PathBuf::from(&it.node.path),
-                bytes: it.node.bytes,
-                is_dir: it.node.is_dir,
+                name: it.entry.name.clone(),
+                path: it.entry.path.clone(),
+                bytes: it.entry.bytes,
+                is_dir: it.entry.is_dir,
                 x: curr_x,
                 y: container.y,
                 w: item_w,
                 h: d,
                 percentage: it.percentage,
-                category: TreemapCategory::from_path(&it.node.name, it.node.is_dir),
+                category: TreemapCategory::from_path(&it.entry.name, it.entry.is_dir),
+                is_aggregate: it.is_aggregate,
+                state: it.entry.state,
             });
             curr_x += item_w;
         }

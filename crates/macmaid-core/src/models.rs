@@ -73,12 +73,8 @@ pub enum CleanupCategory {
     Temporary,
     #[serde(rename = "Trash")]
     Trash,
-    #[serde(rename = "Uninstalled-app leftovers")]
-    Leftovers,
     #[serde(rename = "Installer files")]
     Installers,
-    #[serde(rename = "Maintenance commands")]
-    Maintenance,
 }
 
 impl CleanupCategory {
@@ -92,9 +88,7 @@ impl CleanupCategory {
             Self::PackageManagers => "Package-manager caches",
             Self::Temporary => "Temporary files",
             Self::Trash => "Trash",
-            Self::Leftovers => "Uninstalled-app leftovers",
             Self::Installers => "Installer files",
-            Self::Maintenance => "Maintenance commands",
         }
     }
 }
@@ -105,7 +99,6 @@ pub enum ActionType {
     RemovePath,
     RemoveChildren,
     Command,
-    CommandWithCacheFallback,
     ManualCacheFallback,
     MoveToTrash,
 }

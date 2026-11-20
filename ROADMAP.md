@@ -1,52 +1,36 @@
-# MacMaid — v1.0.0 Yolu ve Sonrası
+# MacMaid roadmap
 
-Tüm harita kararları çözüldü: [issue #26](https://github.com/DevOpen-io/MacMaid/issues/26).
-Bu dosya, tag'lenmemiş kalan işleri ve post-1.0 backlog'unu listeler.
+MacMaid is a Rust desktop application. The former Python/Web/CLI/TUI migration is complete and
+removed from the product.
 
-Her madde ortak backend ve güvenlik modelini kullanmalıdır:
+## Release bar
 
-```text
-Discover → Classify → PathSafety → Whitelist → Preview → Confirmation → Execute → Verify → History
-```
+- [ ] `cargo fmt --all -- --check` passes
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes
+- [ ] `cargo test --workspace` passes
+- [ ] `./scripts/build-macos-app.sh` produces a launchable `.app`
+- [ ] Manual scan → review → cancel test passes
+- [ ] Manual scan → review → execute test passes on disposable data
+- [ ] Trash history and restore verified
+- [ ] English and Turkish UI reviewed
+- [ ] README, SECURITY and architecture docs match current code
+- [ ] Version synchronized in `Cargo.toml` and `Cargo.lock`
+- [ ] Release CI creates a new immutable tag only after all checks pass
 
-## v1.0.0 Release Bar'ı (onaylı)
+## Next engineering work
 
-Tag ancak şunların tamamı sağlanınca atılır:
+- [ ] Automated UI interaction coverage for review confirm/cancel paths
+- [ ] Application icon extraction for the installed-app list
+- [ ] Menubar quick-status surface
+- [ ] First-run Full Disk Access guidance
+- [ ] Signed and notarized release build
+- [ ] Intel packaged build
+- [ ] More localized languages
 
-- [ ] `uv run ruff check src/macmaid tests_py` → 0 hata
-- [ ] `uv run mypy` → 0 hata
-- [ ] `uv run pytest tests_py -q` → tamamı yeşil
-- [ ] Dört sürüm yüzeyi `1.0.0`'da senkron: `pyproject.toml`, `src/macmaid/__init__.py`, `uv.lock`, `src/macmaid/WebUI/index.html`
-- [ ] README / SECURITY / FAQ iddiaları koda karşı doğru
-- [ ] **Temiz makinede manuel smoke testi** (tag öncesi şart):
-  - DMG'den kurulum → Gatekeeper akışı (Open Anyway / quarantine) beklenen gibi
-  - Full Disk Access ver → `macmaid doctor` "Granted" raporluyor
-  - Bir gerçek Smart Clean turu: preview → review → uygula → history'de kayıt
-- [ ] `main`'e push → release CI `v1.0.0` immutable tag + GitHub Release + sha256 asset'leri + Homebrew tap güncellemesi
-- [ ] Release sonrası doğrulama: `brew install --cask macmaid` ve DMG indirme gerçekten çalışıyor
+## Out of scope
 
-## Kararlar (1.0 için kilitli)
-
-- **Platform**: macOS 13+, arm64 paketlenmiş dağıtım; Intel yalnızca source/`install.sh`/`uv tool` (#36)
-- **İmzalama**: 1.0 unsigned/unnotarized çıkar; Gatekeeper FAQ yolu kalıcı (#37, tarif #27'de hazır)
-- **Update**: kanal-aware `macmaid update`; brew self-apply review-gated, diğer kanallar release linki (#33)
-- **Onboarding**: minimal inline FDA/TCC uyarısı tüm yüzeylerde, terminal-app tuzağı dahil (#34)
-- **Destek**: issue formları + private vuln reporting + README FAQ; ayrı CHANGELOG yok, Discussions yok (#35)
-- **Özellik seti**: donmuş — Smart Clean, Treemap, App removal, Memory, Developer/Browser Storage, Duplicates, Large Files, Smart Downloads, History
-- **Semver**: `1.0.0` tag'i CLI komut/flag yüzeyini ve Web API endpoint kontratlarını public yapar; kırıcı değişiklik → `2.0.0`. İç refactor ve UI düzeltmeleri minor/patch'te devam eder
-
-## Sıradaki adımlar (sıralı)
-
-- [ ] 1. Bu session'ın birikmiş 1.0-readiness değişikliklerini `main`'e land et (commit/merge)
-- [ ] 2. Yukarıdaki manuel smoke testini gerçek makinede koş
-- [ ] 3. Sürüm yüzeylerini `1.0.0`'a çek, kapıları koştur
-- [ ] 4. `main`'e push → CI release'ini izle → Homebrew + DMG kurulumunu doğrula
-
-## Post-1.0 backlog (öncelik sırasız)
-
-- **Apple imzalama + notarization** — Developer Program önkoşulu gelince; mekanik tarif [docs/research/notarization-ci.md](https://github.com/DevOpen-io/MacMaid/blob/main/docs/research/notarization-ci.md) (#27)
-- **Intel (x86_64) paketlenmiş build'ler** — x86 runner veya cross-compile CI işi
-- **Genişletilmiş lokalizasyon** — CONTRIBUTING/docs İngilizce paritesi ve ek diller
-- **Karşılaştırıcı özellik yüzeyleri** — Finder extension, menu-bar widget (gap audit post-1.0 listesi)
-- **Support-bundle export + in-app feedback** — tek tıkla teşhis paketi; issue'a eklenebilir çıktı
-- **GitHub Discussions / curated CHANGELOG** — yalnızca talep oluşursa
+- localhost web application
+- Python runtime
+- terminal CLI/TUI product surfaces
+- deleting browser sessions, cookies, credentials or user documents as “cache”
+- running destructive work as root

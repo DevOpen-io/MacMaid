@@ -1,4 +1,5 @@
 pub mod app_uninstaller;
+pub mod browser;
 pub mod developer;
 pub mod doctor;
 pub mod downloads;
@@ -11,3 +12,4 @@ pub mod settings;
 pub mod sidebar;
 pub mod smart_clean;
 pub mod treemap;
+pub mod widgets;

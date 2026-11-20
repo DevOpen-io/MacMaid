@@ -2,13 +2,23 @@ use plist::Value;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use sysinfo::{ProcessesToUpdate, System};
 
 use crate::cancellation::CancellationToken;
 use crate::cleaner::Cleaner;
 use crate::safety::dirs_home;
-use crate::system::{process_running, run_command, size_of, which};
+use crate::system::{run_command, size_of, which};
+
+/// Automated application uninstall is unavailable: no supported route proves which package manager
+/// owns a bundle. A `brew list --cask` name match is a heuristic, and neither a missing `brew`
+/// binary nor an absent cask match proves that a bundle is unmanaged, so guessing could remove
+/// files MacMaid does not own. The constant only tells the desktop view that the action cannot be
+/// offered; [`ApplicationManager::uninstall_app`] and
+/// [`crate::operations::OperationService::stage_uninstall`] refuse regardless of its value.
+pub const AUTOMATED_UNINSTALL_AVAILABLE: bool = false;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +29,7 @@ pub struct InstalledApplication {
     pub version: String,
     pub bytes: u64,
     pub brew_cask: Option<String>,
+    pub is_running: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,9 +42,26 @@ pub struct AppComponent {
     pub selected: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UninstallOutcome {
+    pub bundle_removed: bool,
+    pub components_removed: usize,
+    pub trashed_bytes: u64,
+    pub failed: usize,
+    pub details: Vec<String>,
+}
+
 pub struct ApplicationManager;
 
 impl ApplicationManager {
+    /// The refusal every automated uninstall route returns before it touches the filesystem.
+    pub fn automated_uninstall_refusal(app_name: &str) -> String {
+        format!(
+            "MacMaid cannot prove which package manager owns {app_name}, so it will not remove the application automatically; nothing was removed"
+        )
+    }
+
     pub fn valid_bundle_id(value: &str) -> bool {
         let parts: Vec<&str> = value.split('.').collect();
         parts.len() >= 2
@@ -55,13 +83,10 @@ impl ApplicationManager {
     ) -> Vec<InstalledApplication> {
         let mut apps = Vec::new();
         let home = dirs_home().unwrap_or_else(|| PathBuf::from("/Users/unknown"));
-        let search_roots = [
-            PathBuf::from("/Applications"),
-            home.join("Applications"),
-            PathBuf::from("/System/Applications"),
-        ];
+        let search_roots = [PathBuf::from("/Applications"), home.join("Applications")];
 
         let homebrew_casks = Self::detect_homebrew_casks();
+        let running_processes = Self::running_process_snapshot();
 
         for root in &search_roots {
             if !root.exists() {
@@ -77,9 +102,14 @@ impl ApplicationManager {
 
                     let path = entry.path();
                     if path.is_dir() && path.extension().map(|e| e == "app").unwrap_or(false) {
-                        if let Some(app) =
+                        if let Some(mut app) =
                             Self::inspect_app_bundle(&path, &homebrew_casks, cancellation)
                         {
+                            let bundle_prefix = format!("{}/Contents/", app.path);
+                            app.is_running = running_processes.iter().any(|(name, executable)| {
+                                executable.starts_with(&bundle_prefix)
+                                    || name.eq_ignore_ascii_case(&app.name)
+                            });
                             apps.push(app);
                         }
                     }
@@ -109,6 +139,9 @@ impl ApplicationManager {
             .and_then(|v| v.as_string())
             .unwrap_or_default()
             .to_string();
+        if !Self::valid_bundle_id(&bundle_id) || bundle_id.starts_with("com.apple.") {
+            return None;
+        }
 
         let name = dict
             .get("CFBundleDisplayName")
@@ -137,7 +170,11 @@ impl ApplicationManager {
             .unwrap_or_default()
             .to_string_lossy()
             .to_lowercase();
-        let cask_match = casks.iter().find(|c| c.to_lowercase() == stem).cloned();
+        let normalized_stem = normalize_app_key(&stem);
+        let cask_match = casks
+            .iter()
+            .find(|cask| normalize_app_key(cask) == normalized_stem)
+            .cloned();
 
         Some(InstalledApplication {
             name,
@@ -146,7 +183,26 @@ impl ApplicationManager {
             version,
             bytes,
             brew_cask: cask_match,
+            is_running: false,
         })
+    }
+
+    fn running_process_snapshot() -> Vec<(String, String)> {
+        let mut system = System::new();
+        system.refresh_processes(ProcessesToUpdate::All, true);
+        system
+            .processes()
+            .values()
+            .map(|process| {
+                (
+                    process.name().to_string_lossy().to_string(),
+                    process
+                        .exe()
+                        .map(|path| path.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect()
     }
 
     fn detect_homebrew_casks() -> HashSet<String> {
@@ -248,15 +304,32 @@ impl ApplicationManager {
             crate::safety::PathSafetyError::EmptyOrSuspicious("no home directory".into())
         })?;
         let roots = [PathBuf::from("/Applications"), home.join("Applications")];
-        if !roots.iter().any(|r| path.starts_with(r)) || !path.to_string_lossy().ends_with(".app") {
+        if !roots
+            .iter()
+            .any(|root| path.parent() == Some(root.as_path()))
+            || path.extension().is_none_or(|extension| extension != "app")
+        {
             return Err(crate::safety::PathSafetyError::OutsideCleanupRoots(path));
         }
-        if app.bundle_id.starts_with("com.apple.") {
+        if app.bundle_id.starts_with("com.apple.") || !Self::valid_bundle_id(&app.bundle_id) {
             return Err(crate::safety::PathSafetyError::EmptyOrSuspicious(
-                "Apple system applications cannot be removed".into(),
+                "Apple or unidentified applications cannot be removed".into(),
             ));
         }
         crate::safety::PathSafety::reject_symlink_ancestors(&path)?;
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|_| crate::safety::PathSafetyError::TargetUnavailable(path.clone()))?;
+        let uid = unsafe { libc::getuid() };
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+            return Err(crate::safety::PathSafetyError::NotOwnedByCurrentUser(path));
+        }
+        let actual_id = read_bundle_id(&path)
+            .ok_or_else(|| crate::safety::PathSafetyError::TargetUnavailable(path.clone()))?;
+        if actual_id != app.bundle_id {
+            return Err(crate::safety::PathSafetyError::EmptyOrSuspicious(
+                "application bundle identity changed".into(),
+            ));
+        }
         Ok(path)
     }
 
@@ -283,79 +356,59 @@ impl ApplicationManager {
             return Err(crate::safety::PathSafetyError::OutsideCleanupRoots(path));
         }
         crate::safety::PathSafety::reject_symlink_ancestors(&path)?;
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|_| crate::safety::PathSafetyError::TargetUnavailable(path.clone()))?;
+        let uid = unsafe { libc::getuid() };
+        if meta.file_type().is_symlink() || meta.uid() != uid {
+            return Err(crate::safety::PathSafetyError::NotOwnedByCurrentUser(path));
+        }
         Ok(path)
     }
 
+    /// Automated bundle removal stays fail-closed. A package-manager guess would either run a
+    /// manager command for a bundle the manager does not own, or move a managed bundle to Trash,
+    /// so this refuses before any manager command or Trash move, and never falls back from one to
+    /// the other. Read-only inventory and inspection stay available.
     pub fn uninstall_app(
         app: &InstalledApplication,
-        components_to_remove: &[String],
-        cleaner: &Cleaner,
-    ) -> Result<u64, String> {
-        let app_path = PathBuf::from(&app.path);
+        _selected_components: &[AppComponent],
+        _allow_user_data: bool,
+        _cleaner: &Cleaner,
+    ) -> Result<UninstallOutcome, String> {
+        Err(Self::automated_uninstall_refusal(&app.name))
+    }
+}
 
-        if process_running(&app.bundle_id) || process_running(&app.name) {
-            return Err(format!("Close {} first before uninstalling", app.name));
-        }
+fn normalize_app_key(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
 
-        let mut total_reclaimed: u64 = 0;
-        let mut bundle_removed = false;
+fn read_bundle_id(bundle: &Path) -> Option<String> {
+    let plist = Value::from_file(bundle.join("Contents/Info.plist")).ok()?;
+    plist
+        .as_dictionary()?
+        .get("CFBundleIdentifier")?
+        .as_string()
+        .map(ToString::to_string)
+}
 
-        // If Homebrew Cask: try brew uninstall --cask first
-        if let Some(cask) = &app.brew_cask {
-            if let Some(brew) = which("brew") {
-                let res = run_command(
-                    &brew.to_string_lossy(),
-                    &["uninstall", "--cask", cask],
-                    Duration::from_secs(120),
-                    None,
-                );
-                if res.succeeded() {
-                    total_reclaimed += app.bytes;
-                    bundle_removed = true;
-                } else {
-                    return Err(format!("Homebrew cask uninstall failed: {}", res.stderr));
-                }
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::normalize_app_key;
 
-        if !bundle_removed && app_path.exists() {
-            // Native move .app bundle to trash with proper app bundle validator
-            cleaner.move_reviewed_item_to_trash(
-                &app_path,
-                |p| Self::validate_app_bundle(p, app),
-                Some(app.bytes),
-            )?;
-            total_reclaimed += app.bytes;
-            bundle_removed = true;
-        }
-
-        // Remove selected leftover components
-        let mut leftovers_removed = 0;
-        for comp_path_str in components_to_remove {
-            let comp_path = PathBuf::from(comp_path_str);
-            if comp_path.exists() {
-                let size = size_of(&comp_path, None);
-                if cleaner
-                    .move_reviewed_item_to_trash(
-                        &comp_path,
-                        Self::validate_app_component,
-                        Some(size),
-                    )
-                    .is_ok()
-                {
-                    total_reclaimed += size;
-                    leftovers_removed += 1;
-                }
-            }
-        }
-
-        if !bundle_removed && leftovers_removed == 0 {
-            return Err(format!(
-                "No components of {} could be uninstalled; verify path permissions.",
-                app.name
-            ));
-        }
-
-        Ok(total_reclaimed)
+    #[test]
+    fn cask_names_match_human_app_names() {
+        assert_eq!(
+            normalize_app_key("google-chrome"),
+            normalize_app_key("Google Chrome")
+        );
+        assert_eq!(
+            normalize_app_key("visual-studio-code"),
+            normalize_app_key("Visual Studio Code")
+        );
     }
 }

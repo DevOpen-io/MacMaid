@@ -1,0 +1,453 @@
+//! Developer-only visual capture harness for populated MacMaid views.
+//!
+//! It renders the production view functions with deterministic fixture data, saves the eframe
+//! viewport screenshot (`ViewportCommand::Screenshot`) as a PNG and closes itself. It never
+//! scans the filesystem, never stages an operation and never calls `ApplicationManager`.
+//!
+//! ```sh
+//! MACMAID_CAPTURE_OUT=build/ui-captures \
+//! MACMAID_CAPTURE_VIEW=apps MACMAID_CAPTURE_THEME=dark \
+//! MACMAID_CAPTURE_LANGUAGE=en MACMAID_CAPTURE_WIDTH=1180 MACMAID_CAPTURE_HEIGHT=790 \
+//! cargo run --example ui_visual_capture
+//! ```
+//!
+//! `MACMAID_CAPTURE_ICONS` selects where the application icons come from:
+//!
+//! - `fixture` (default) draws deterministic squares in memory. Nothing is read from disk and no
+//!   bundle is opened.
+//! - `native` reads the real icons of the explicitly listed bundles below, through the same
+//!   `NSWorkspace` path the product uses. The list is fixed; `/Applications` and the home folder
+//!   are never enumerated, and the window still ignores all input.
+
+#[path = "../tests/support/ui_fixture.rs"]
+mod ui_fixture;
+
+use eframe::egui;
+use macmaid_core::apps::InstalledApplication;
+use macmaid_core::i18n::Language;
+use macmaid_gui::app_icons::read_bundle_icon;
+use macmaid_gui::branding::BrandedLogo;
+use macmaid_gui::scan_progress::{ScanProgress, ScanProgressRegistry, ScanScope};
+use macmaid_gui::theme::ThemeMode;
+use macmaid_gui::views::app_uninstaller::{render_app_uninstaller_view, AppUninstallerViewState};
+use macmaid_gui::views::developer::render_developer_storage_view;
+use macmaid_gui::views::duplicates::render_duplicates_view;
+use macmaid_gui::views::large_files::render_large_files_view;
+use macmaid_gui::views::project_purge::render_project_purge_view;
+use macmaid_gui::views::sidebar::{render_sidebar, NavTab, SIDEBAR_WIDTH};
+use std::path::PathBuf;
+
+const MAX_FRAMES: u32 = 240;
+const SETTLE_FRAMES: u32 = 3;
+
+/// Bundles the creator explictly opts into when `MACMAID_CAPTURE_ICONS=native`. Every entry is a
+/// read-only icon probe of one bundle path; missing paths are simply skipped.
+const NATIVE_PROBE_BUNDLES: [&str; 12] = [
+    "/System/Applications/Calculator.app",
+    "/System/Applications/Music.app",
+    "/System/Applications/Maps.app",
+    "/System/Applications/Notes.app",
+    "/System/Applications/Calendar.app",
+    "/System/Applications/Photos.app",
+    "/System/Applications/App Store.app",
+    "/System/Applications/Utilities/Terminal.app",
+    "/System/Applications/Utilities/Activity Monitor.app",
+    "/Applications/Safari.app",
+    "/Applications/Keynote.app",
+    "/Applications/Numbers.app",
+];
+
+/// The App Uninstaller state for the capture: fixture rows with in-memory squares by default, or
+/// real bundle rows with real local icons when the operator asks for the native probe.
+fn app_uninstaller_state(native_icons: bool) -> AppUninstallerViewState {
+    if !native_icons {
+        let mut state = ui_fixture::populated_app_uninstaller_state();
+        ui_fixture::fixture_app_icons(&mut state);
+        return state;
+    }
+    let apps: Vec<InstalledApplication> = NATIVE_PROBE_BUNDLES
+        .iter()
+        .filter_map(|path| probed_application(path))
+        .collect();
+    let selected_app_index = (!apps.is_empty()).then_some(apps.len().min(3) - 1);
+    let mut state = AppUninstallerViewState {
+        apps,
+        selected_app_index,
+        ..Default::default()
+    };
+    state
+        .icons
+        .sync_inventory(state.apps.iter().map(|app| app.path.as_str()));
+    for app in &state.apps {
+        let pixels = read_bundle_icon(&app.path);
+        state.icons.store(&app.path, pixels);
+    }
+    state
+}
+
+/// Read the display metadata of one bundle for the probe rows. Only the bundle's own
+/// `Contents/Info.plist` is opened; the directories around it are never listed.
+fn probed_application(bundle_path: &str) -> Option<InstalledApplication> {
+    let bundle = std::path::Path::new(bundle_path);
+    let info = plist::Value::from_file(bundle.join("Contents/Info.plist")).ok()?;
+    let dictionary = info.as_dictionary()?;
+    let string = |key: &str| {
+        dictionary
+            .get(key)
+            .and_then(plist::Value::as_string)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let name = {
+        let display = string("CFBundleDisplayName");
+        if display.is_empty() {
+            bundle.file_stem()?.to_string_lossy().into_owned()
+        } else {
+            display
+        }
+    };
+    Some(InstalledApplication {
+        name,
+        path: bundle_path.to_string(),
+        bundle_id: string("CFBundleIdentifier"),
+        version: string("CFBundleShortVersionString"),
+        // Only the bundle's own directory entry is read here; the probe never walks the bundle.
+        bytes: std::fs::metadata(bundle)
+            .map(|meta| meta.len())
+            .unwrap_or(0),
+        brew_cask: None,
+        is_running: false,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum CaptureView {
+    Apps,
+    Developer,
+    ProjectPurge,
+    LargeFiles,
+    Duplicates,
+}
+
+impl CaptureView {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "apps" => Some(Self::Apps),
+            "developer" => Some(Self::Developer),
+            "project-purge" => Some(Self::ProjectPurge),
+            "large-files" => Some(Self::LargeFiles),
+            "duplicates" => Some(Self::Duplicates),
+            _ => None,
+        }
+    }
+
+    fn slug(self) -> &'static str {
+        match self {
+            Self::Apps => "apps",
+            Self::Developer => "developer",
+            Self::ProjectPurge => "project-purge",
+            Self::LargeFiles => "large-files",
+            Self::Duplicates => "duplicates",
+        }
+    }
+}
+
+type ViewRenderer = Box<dyn FnMut(&mut egui::Ui)>;
+
+/// Deterministic live progress fixture for the capture. The operator opts in with
+/// `MACMAID_CAPTURE_PROGRESS=1`; the strip then shows a fixed stage, path and count, and no scan
+/// ever runs.
+fn fixture_scan_progress(scope: ScanScope) -> ScanProgressRegistry {
+    let mut registry = ScanProgressRegistry::default();
+    let scan = registry.begin(scope);
+    scan.report(ScanProgress::new(
+        match scope {
+            ScanScope::ProjectPurge => "Measuring project artifacts",
+            _ => scope.initial_stage(),
+        },
+        Some("~/Project/design-system/node_modules/.cache/webpack/deep/generated/chunk.js"),
+        Some(4_218),
+    ));
+    assert!(registry.take(scope));
+    registry
+}
+
+struct CaptureApp {
+    theme: ThemeMode,
+    language: Language,
+    tab: NavTab,
+    logo: BrandedLogo,
+    render: ViewRenderer,
+    frames: u32,
+    screenshot_requested: bool,
+    output_path: PathBuf,
+}
+
+impl CaptureApp {
+    fn new(
+        view: CaptureView,
+        theme: ThemeMode,
+        language: Language,
+        viewport: [f32; 2],
+        output_dir: PathBuf,
+        native_icons: bool,
+    ) -> Self {
+        let mut logo = BrandedLogo::default();
+        let with_progress =
+            std::env::var("MACMAID_CAPTURE_PROGRESS").is_ok_and(|value| value == "1");
+        let (tab, render): (NavTab, ViewRenderer) = match view {
+            CaptureView::Apps => {
+                let mut state = app_uninstaller_state(native_icons);
+                let registry =
+                    with_progress.then(|| fixture_scan_progress(ScanScope::AppUninstaller));
+                (
+                    NavTab::AppUninstaller,
+                    Box::new(move |ui: &mut egui::Ui| {
+                        let progress = registry
+                            .as_ref()
+                            .and_then(|registry| registry.active(ScanScope::AppUninstaller));
+                        // Rendering must not stage anything: the returned action is dropped.
+                        let _ =
+                            render_app_uninstaller_view(ui, &theme, &mut state, progress, language);
+                    }),
+                )
+            }
+            CaptureView::Developer => {
+                let mut state = ui_fixture::populated_developer_state();
+                let registry =
+                    with_progress.then(|| fixture_scan_progress(ScanScope::DeveloperStorage));
+                if registry.is_some() {
+                    state.is_scanning = true;
+                }
+                (
+                    NavTab::DeveloperStorage,
+                    Box::new(move |ui| {
+                        let progress = registry
+                            .as_ref()
+                            .and_then(|registry| registry.active(ScanScope::DeveloperStorage));
+                        let _ = render_developer_storage_view(
+                            ui, &theme, &mut state, progress, language,
+                        );
+                    }),
+                )
+            }
+            CaptureView::ProjectPurge => {
+                let mut state = ui_fixture::populated_project_purge_state();
+                let registry =
+                    with_progress.then(|| fixture_scan_progress(ScanScope::ProjectPurge));
+                if registry.is_some() {
+                    state.is_scanning = true;
+                }
+                (
+                    NavTab::ProjectPurge,
+                    Box::new(move |ui: &mut egui::Ui| {
+                        let progress = registry
+                            .as_ref()
+                            .and_then(|registry| registry.active(ScanScope::ProjectPurge));
+                        let _ =
+                            render_project_purge_view(ui, &theme, &mut state, progress, language);
+                    }),
+                )
+            }
+            CaptureView::LargeFiles => {
+                let mut state = ui_fixture::populated_large_files_state();
+                let registry = with_progress.then(|| fixture_scan_progress(ScanScope::LargeFiles));
+                if registry.is_some() {
+                    state.is_scanning = true;
+                }
+                (
+                    NavTab::LargeFiles,
+                    Box::new(move |ui: &mut egui::Ui| {
+                        let progress = registry
+                            .as_ref()
+                            .and_then(|registry| registry.active(ScanScope::LargeFiles));
+                        let _ = render_large_files_view(ui, &theme, &mut state, progress, language);
+                    }),
+                )
+            }
+            CaptureView::Duplicates => {
+                let mut state = ui_fixture::populated_duplicates_state();
+                let registry = with_progress.then(|| fixture_scan_progress(ScanScope::Duplicates));
+                if registry.is_some() {
+                    state.is_scanning = true;
+                }
+                (
+                    NavTab::DuplicateFinder,
+                    Box::new(move |ui: &mut egui::Ui| {
+                        let progress = registry
+                            .as_ref()
+                            .and_then(|registry| registry.active(ScanScope::Duplicates));
+                        let _ = render_duplicates_view(ui, &theme, &mut state, progress, language);
+                    }),
+                )
+            }
+        };
+        let output_path = output_dir.join(format!(
+            "{}-{}-{}-{}x{}.png",
+            view.slug(),
+            match theme {
+                ThemeMode::Dark => "dark",
+                ThemeMode::Light => "light",
+            },
+            language.code(),
+            viewport[0] as i32,
+            viewport[1] as i32
+        ));
+        Self {
+            theme,
+            language,
+            tab,
+            logo: std::mem::take(&mut logo),
+            render,
+            frames: 0,
+            screenshot_requested: false,
+            output_path,
+        }
+    }
+
+    fn save_screenshot(&self, image: &egui::ColorImage) {
+        let width = image.size[0] as u32;
+        let height = image.size[1] as u32;
+        let mut rgba = Vec::with_capacity(image.pixels.len() * 4);
+        for pixel in &image.pixels {
+            rgba.extend_from_slice(&pixel.to_array());
+        }
+        match image::save_buffer(
+            &self.output_path,
+            &rgba,
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+        ) {
+            Ok(()) => println!("captured {}", self.output_path.display()),
+            Err(error) => {
+                eprintln!("could not write {}: {error}", self.output_path.display());
+                std::process::exit(2);
+            }
+        }
+    }
+}
+
+impl eframe::App for CaptureApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Clicking an application row would call `ApplicationManager::scan_app_components`, so
+        // the fixture window ignores pointer input. Only the screenshot reply is kept.
+        ctx.input_mut(|input| {
+            input.pointer = egui::PointerState::default();
+            input
+                .events
+                .retain(|event| matches!(event, egui::Event::Screenshot { .. }));
+        });
+        self.theme.apply(ctx);
+        self.logo.ensure_loaded(ctx);
+        let mut tab = self.tab;
+        let mut theme = self.theme;
+        egui::SidePanel::left("capture_sidebar")
+            .resizable(false)
+            .exact_width(SIDEBAR_WIDTH)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme.sidebar_bg())
+                    .inner_margin(egui::Margin::symmetric(12, 0)),
+            )
+            .show(ctx, |ui| {
+                render_sidebar(ui, &mut tab, self.language, &mut theme, self.logo.texture());
+            });
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme.bg())
+                    .inner_margin(egui::Margin::symmetric(18, 16)),
+            )
+            .show(ctx, |ui| (self.render)(ui));
+
+        self.frames += 1;
+        if self.frames < SETTLE_FRAMES {
+            ctx.request_repaint();
+            return;
+        }
+        if !self.screenshot_requested {
+            self.screenshot_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            ctx.request_repaint();
+            return;
+        }
+        let image = ctx.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(image) = image {
+            self.save_screenshot(&image);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if self.frames > MAX_FRAMES {
+            eprintln!("no screenshot event after {MAX_FRAMES} frames");
+            std::process::exit(2);
+        }
+        ctx.request_repaint();
+    }
+}
+
+fn env_or(name: &str, fallback: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| fallback.to_string())
+}
+
+fn main() -> eframe::Result<()> {
+    let view_name = env_or("MACMAID_CAPTURE_VIEW", "apps");
+    let Some(view) = CaptureView::parse(&view_name) else {
+        eprintln!(
+            "unknown MACMAID_CAPTURE_VIEW '{view_name}'; expected apps, developer, \
+             project-purge, large-files or duplicates"
+        );
+        std::process::exit(2);
+    };
+    let theme = match env_or("MACMAID_CAPTURE_THEME", "dark").as_str() {
+        "light" => ThemeMode::Light,
+        _ => ThemeMode::Dark,
+    };
+    let language = match env_or("MACMAID_CAPTURE_LANGUAGE", "en").as_str() {
+        "tr" => Language::Turkish,
+        _ => Language::English,
+    };
+    let width = env_or("MACMAID_CAPTURE_WIDTH", "1180")
+        .parse::<f32>()
+        .unwrap_or(1180.0);
+    let height = env_or("MACMAID_CAPTURE_HEIGHT", "790")
+        .parse::<f32>()
+        .unwrap_or(790.0);
+    let output_dir = PathBuf::from(env_or("MACMAID_CAPTURE_OUT", "build/ui-captures"));
+    if let Err(error) = std::fs::create_dir_all(&output_dir) {
+        eprintln!(
+            "could not create capture directory {}: {error}",
+            output_dir.display()
+        );
+        std::process::exit(2);
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([width, height])
+            .with_title("MacMaid UI capture"),
+        ..Default::default()
+    };
+    let native_icons = env_or("MACMAID_CAPTURE_ICONS", "fixture") == "native";
+    let app = CaptureApp::new(
+        view,
+        theme,
+        language,
+        [width, height],
+        output_dir,
+        native_icons,
+    );
+    eframe::run_native(
+        "macmaid-ui-capture",
+        options,
+        Box::new(move |cc| {
+            macmaid_gui::fonts::install_macos_fonts(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
+    )
+}

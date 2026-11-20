@@ -1,13 +1,19 @@
+use crate::icons::{icon, Icon};
+use crate::scan_progress::ActiveScan;
 use crate::theme::ThemeMode;
+use crate::views::widgets::{
+    action_button, card_frame, empty_state, page_header, scan_progress_indicator, trailing_label,
+};
 use eframe::egui::{self, RichText};
 use macmaid_core::developer::DeveloperSection;
+use macmaid_core::i18n::{translate, Language};
 use macmaid_core::system::human_bytes;
 
 #[derive(Default)]
 pub struct DeveloperStorageViewState {
     pub is_scanning: bool,
     pub sections: Vec<DeveloperSection>,
-    pub status_msg: String,
+    pub has_scanned: bool,
 }
 
 pub enum DeveloperStorageAction {
@@ -22,130 +28,75 @@ pub fn render_developer_view(
     ui: &mut egui::Ui,
     theme: &ThemeMode,
     state: &mut DeveloperStorageViewState,
-    is_turkish: bool,
+    progress: Option<&ActiveScan>,
+    language: Language,
 ) -> DeveloperStorageAction {
     let mut action = DeveloperStorageAction::None;
+    let t = |key| translate(key, language);
 
-    // Header & Toolbar
-    egui::Frame::NONE
-        .fill(theme.card_bg())
-        .stroke(theme.card_border())
-        .corner_radius(theme.corner_radius_md())
-        .inner_margin(10.0)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let header_title = if is_turkish {
-                    "Geliştirici Ortamı ve Paket Alanı:"
-                } else {
-                    "Developer Environment Storage:"
-                };
-                ui.label(RichText::new(header_title).strong());
+    if page_header(
+        ui,
+        theme,
+        t("Developer Storage"),
+        t("Reclaim rebuildable caches without deleting runtimes, tools or project sources."),
+        t("Scan Developer Storage"),
+        !state.is_scanning,
+    ) {
+        action = DeveloperStorageAction::TriggerScan;
+    }
+    scan_progress_indicator(ui, theme, progress, language);
+    ui.add_space(10.0);
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let scan_text = if is_turkish {
-                        "⚡ Geliştirici Alanını Tara"
-                    } else {
-                        "⚡ Scan Developer Storage"
-                    };
-                    let scan_btn = egui::Button::new(
-                        RichText::new(scan_text)
-                            .color(eframe::egui::Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(theme.accent());
-
-                    if ui.add_enabled(!state.is_scanning, scan_btn).clicked() {
-                        action = DeveloperStorageAction::TriggerScan;
-                    }
-                });
-            });
-        });
-
-    ui.add_space(8.0);
-
-    // Sections List
     egui::ScrollArea::vertical().show(ui, |ui| {
         if state.is_scanning {
-            ui.vertical_centered(|ui| {
-                ui.add_space(40.0);
-                ui.spinner();
-                ui.add_space(8.0);
-                let scanning_text = if is_turkish {
-                    "Geliştirici önbellekleri ve ortamları taranıyor..."
-                } else {
-                    &state.status_msg
-                };
-                ui.label(
-                    RichText::new(scanning_text)
-                        .size(13.0)
-                        .color(theme.accent()),
-                );
-            });
-        } else if state.sections.is_empty() {
-            ui.vertical_centered(|ui| {
-                ui.add_space(40.0);
-                let empty_text = if is_turkish {
-                    "Önbellekleri ve simülatörleri incelemek için 'Geliştirici Alanını Tara' düğmesine tıklayın."
-                } else {
-                    "Click 'Scan Developer Storage' to inspect package caches and simulators."
-                };
-                ui.label(
-                    RichText::new(empty_text)
-                        .size(13.0)
-                        .color(theme.text_secondary()),
-                );
-            });
-        } else {
-            for section in &state.sections {
-                egui::Frame::NONE
-                    .fill(theme.card_bg())
-                    .stroke(theme.card_border())
-                    .corner_radius(theme.corner_radius_sm())
-                    .inner_margin(10.0)
-                    .show(ui, |ui| {
+            empty_state(
+                ui,
+                theme,
+                t("Scanning developer caches..."),
+                progress.is_none(),
+            );
+            return;
+        }
+        if state.sections.is_empty() {
+            empty_state(ui, theme, t("No developer caches found."), false);
+            return;
+        }
+
+        for section in &state.sections {
+            card_frame(theme, 11).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    icon(ui, Icon::Developer, theme.accent(), 18.0);
+                    ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(&section.name).strong().size(13.5));
-                                    ui.label(
-                                        RichText::new(human_bytes(section.bytes))
-                                            .color(theme.accent())
-                                            .strong(),
-                                    );
-                                });
-                                ui.label(
-                                    RichText::new(&section.description)
-                                        .size(11.0)
-                                        .color(theme.text_secondary()),
-                                );
-                            });
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let can_clean = section.bytes > 0 && section.cleanable;
-                                    let clean_label = if is_turkish { "Temizle" } else { "Clean" };
-                                    let clean_btn = egui::Button::new(
-                                        RichText::new(clean_label)
-                                            .color(eframe::egui::Color32::WHITE)
-                                            .strong(),
-                                    )
-                                    .fill(if can_clean {
-                                        theme.danger()
-                                    } else {
-                                        theme.text_secondary()
-                                    });
-
-                                    if ui.add_enabled(can_clean, clean_btn).clicked() {
-                                        action =
-                                            DeveloperStorageAction::StageClean(section.clone());
-                                    }
-                                },
+                            ui.label(RichText::new(&section.name).strong().size(13.0));
+                            ui.label(
+                                RichText::new(human_bytes(section.bytes))
+                                    .color(theme.accent())
+                                    .strong(),
                             );
                         });
+                        if let Some(path) = &section.path {
+                            ui.label(RichText::new(path).size(9.5).color(theme.text_secondary()));
+                        }
                     });
-                ui.add_space(4.0);
-            }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let can_clean = section.cleanable && section.bytes > 0;
+                        let button = action_button(theme, t("Clean"), can_clean, theme.danger());
+                        if ui.add_enabled(can_clean, button).clicked() {
+                            action = DeveloperStorageAction::StageClean(section.clone());
+                        }
+                        if !section.cleanable {
+                            trailing_label(
+                                ui,
+                                RichText::new(t("Information only"))
+                                    .size(10.0)
+                                    .color(theme.text_secondary()),
+                            );
+                        }
+                    });
+                });
+            });
+            ui.add_space(5.0);
         }
     });
 

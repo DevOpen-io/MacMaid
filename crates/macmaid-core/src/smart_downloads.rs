@@ -54,12 +54,15 @@ impl SmartDownloadsScanner {
 
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
-                let meta = match entry.metadata() {
-                    Ok(m) => m,
+                let meta = match std::fs::symlink_metadata(&path) {
+                    Ok(meta) => meta,
                     Err(_) => continue,
                 };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
 
-                let size = if meta.is_dir() { 0 } else { meta.len() };
+                let size = meta.len();
                 let mtime = meta.modified().unwrap_or(now);
                 let age_days = now
                     .duration_since(mtime)
@@ -121,9 +124,22 @@ impl SmartDownloadsScanner {
 }
 
 fn is_duplicate_filename(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    lower.contains(" (1).")
-        || lower.contains(" (2).")
-        || lower.contains(" 1.")
-        || lower.contains(" 2.")
+    let path = std::path::Path::new(name);
+    let stem = path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+
+    if stem.ends_with(" copy") || stem.ends_with(" kopya") {
+        return true;
+    }
+    if let Some(open) = stem.rfind(" (") {
+        if stem.ends_with(')') && open + 2 < stem.len() - 1 {
+            return stem[open + 2..stem.len() - 1]
+                .chars()
+                .all(|character| character.is_ascii_digit());
+        }
+    }
+    false
 }

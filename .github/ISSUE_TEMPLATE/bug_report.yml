@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a defect in MacMaid (CLI, TUI, Web UI, or the app)
+description: Report a defect in the MacMaid desktop application
 title: "[Bug]: "
 labels: ["bug"]
 body:
@@ -18,29 +18,18 @@ body:
     attributes:
       label: What happened?
       description: A clear description of the bug and what you expected instead.
-      placeholder: "macmaid scan shows ... but ..."
+      placeholder: "Smart Clean shows ... but ..."
     validations:
       required: true
   - type: textarea
     id: reproduce
     attributes:
       label: Steps to reproduce
-      description: The exact command or UI steps that trigger the problem.
+      description: The exact desktop UI steps that trigger the problem.
       placeholder: |
-        1. macmaid scan --profile safe
-        2. ...
-    validations:
-      required: true
-  - type: dropdown
-    id: surface
-    attributes:
-      label: Which surface?
-      options:
-        - CLI (terminal commands)
-        - TUI (interactive terminal UI)
-        - Web UI (browser)
-        - Native app (MacMaid.app)
-        - Install / packaging (DMG, Homebrew, install.sh)
+        1. Open Smart Clean
+        2. Select the Safe profile
+        3. ...
     validations:
       required: true
   - type: dropdown
@@ -49,9 +38,8 @@ body:
       label: How is MacMaid installed?
       options:
         - "Homebrew cask (`brew install --cask macmaid`)"
-        - "Homebrew formula (`brew install macmaid`)"
-        - "DMG / `make prod-install` app bundle"
-        - "`install.sh` / `uv tool`"
+        - "DMG"
+        - "Local app (`make prod-install` / `install.sh`)"
         - Running from source checkout
         - Not sure
     validations:
@@ -60,8 +48,8 @@ body:
     id: version
     attributes:
       label: MacMaid version
-      description: Output of `macmaid --version`
-      placeholder: "0.15.33"
+      description: Version shown beneath the MacMaid name in the sidebar.
+      placeholder: "0.16.0"
     validations:
       required: true
   - type: input
@@ -73,10 +61,10 @@ body:
     validations:
       required: true
   - type: textarea
-    id: doctor
+    id: diagnostics
     attributes:
-      label: Output of `macmaid doctor`
-      description: Paste the full output — it captures compatibility, permissions and Full Disk Access state.
+      label: Health & Doctor results
+      description: Paste the relevant results from the app's Health & Doctor page.
       render: text
     validations:
       required: false

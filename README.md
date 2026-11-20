@@ -5,285 +5,181 @@
 <h1 align="center">MacMaid</h1>
 
 <p align="center">
-  Safe macOS cleanup, disk analysis, app removal and developer-tool maintenance.
+  A safe, reviewed macOS cleaner built as a native Rust desktop application.
 </p>
 
-MacMaid helps you understand what is using space on your Mac and clean reviewed, recoverable targets without turning maintenance into a risk. It is built for normal user accounts, does not ask you to run the app with `sudo`, and keeps destructive actions behind review/confirmation flows.
+MacMaid finds caches, logs, developer artifacts, duplicate files, old downloads, unused applications and recoverable storage without turning a scan into automatic deletion. It runs as a normal user, never requires `sudo`, and keeps every destructive action behind an explicit review step.
 
-## <img src="assets/triangle-alert.svg" alt="Warning" width="32" align="top"> Important safety notice
+## Interface
 
-> **Some tools and features in this project were developed with AI assistance.**
->
-> They are reviewed and tested by the maintainer, but no cleanup utility can be guaranteed risk-free. **Review selected targets carefully, keep backups of important data, and use the software at your own risk.**
+MacMaid is a native desktop application with a macOS sidebar across all 13 views. The original
+MacMaid artwork is embedded as the app icon and sidebar branding, selection summaries keep the
+selected item count and size visible before review, and the sidebar is keyboard navigable. English
+and Turkish text plus light and dark appearance are supported throughout.
 
----
+The App Uninstaller shows each installed application with its own macOS bundle icon: the icon is
+read locally through `NSWorkspace` in the scan worker, off the render frame, downscaled to one
+cached texture per bundle path and reused by the list row and detail header. List icons span the
+height of both text lines. The first texture upload happens on the GUI thread when the icon is
+first drawn; later frames reuse it, and nothing is written to disk. A bundle whose icon read fails keeps the
+shared catalogue glyph instead of disappearing, while a bundle macOS itself has no artwork for
+shows macOS's generic application icon.
 
-## Installation
+Every scanning view paints a compact live progress strip while its worker runs: the localized
+stage, the path currently being read with the full path in its tooltip (when the column is too
+narrow for the whole path the visible text keeps the file or folder name), a processed count only
+where the scanner knows one, and an indeterminate bar instead of a percentage no scanner can know.
+Stage changes — the next scan step, the start of a project artifact measurement, the first file of
+a duplicate hashing pass — always reach the strip, while ordinary walk samples stay rate limited so
+a scanner cannot flood the GUI thread. The Duplicate Finder counts walk entries only while it
+walks, and drops the count when it shows the file it is hashing, because hashed files are not walk
+entries. Progress belongs to the tab that started the scan, so a slow scan is never shown on another tab and
+a superseded result cannot repaint or clear a newer one.
+
+Content uses soft, borderless card surfaces and spacing instead of outlines. Lists truncate long
+labels inside their column and scroll inside the window, so a populated App Uninstaller keeps the
+application rows readable and the detail panel fully visible at the 960x640 minimum window size.
+
+## Requirements
+
+- macOS 13 Ventura or newer
+- Apple Silicon for packaged DMG/Homebrew builds
+- Rust 1.87+ only when building from source
+- Full Disk Access is optional; without it, macOS-protected locations are reported instead of bypassed
+
+## Install
 
 ### Homebrew
 
-After the release workflow has published a version to the Homebrew tap:
-
 ```sh
-# On Homebrew 6.0+, third-party taps must be trusted before tapping:
 brew trust devopen-io/tap
-
 brew tap DevOpen-io/tap
-brew install --cask macmaid   # installs MacMaid.app
-brew install macmaid          # installs the macmaid CLI command
+brew install --cask macmaid
 ```
 
-Then run:
+### Local source install
 
 ```sh
-macmaid
-macmaid ui
-```
-
-The current Homebrew/GitHub Release packages are Apple Silicon (`arm64`) only.
-
-> [!NOTE]
-> **First Launch on macOS (Gatekeeper / "Apple could not verify..." alert):**  
-> Because MacMaid is an open-source tool without paid Apple Developer notarization, macOS Gatekeeper may show an alert on first launch stating *"Apple could not verify MacMaid..."*.
->
-> To open it:
-> 1. Go to **System Settings** → **Privacy & Security**.
-> 2. Scroll down to the **Security** section.
-> 3. Click **Open Anyway** next to the MacMaid blocked notification, then confirm with **Open**.
->
-> Alternatively, you can remove the macOS quarantine flag via Terminal:
-> ```sh
-> xattr -cr /Applications/MacMaid.app
-> # or if using local user Applications:
-> xattr -cr ~/Applications/MacMaid.app
-> ```
-
-### Standalone local app build
-
-For a local production-style install from this repository:
-
-```sh
+git clone https://github.com/DevOpen-io/MacMaid.git
+cd MacMaid
 make prod-install
-```
-
-This builds a standalone `macmaid` binary, installs it to `~/.local/bin/macmaid`, and creates:
-
-```text
-~/Applications/MacMaid.app
-```
-
-Open it with:
-
-```sh
 open ~/Applications/MacMaid.app
 ```
 
-### Developer install
+Packaged builds are ad-hoc signed rather than notarized. If Gatekeeper blocks the first launch:
 
-For development:
+1. Open **System Settings → Privacy & Security**.
+2. Choose **Open Anyway** for MacMaid.
+3. Confirm **Open**.
 
-```sh
-uv sync --all-groups
-uv run macmaid --help
-```
-
-User-local tool install without sudo:
+You can also remove the quarantine attribute after verifying the release checksum:
 
 ```sh
-sh install.sh
+xattr -dr com.apple.quarantine ~/Applications/MacMaid.app
 ```
 
-If `~/.local/bin` is not on your `PATH`, run:
+## What it does
 
-```sh
-uv tool update-shell
-```
-
----
-
-## Quick usage
-
-```sh
-macmaid                         # Terminal UI
-macmaid ui                      # Web UI on 127.0.0.1:8123
-macmaid doctor                  # Capability diagnostics
-macmaid status                  # Read-only system snapshot
-macmaid memory                  # Process memory and growth snapshot
-macmaid memory --stop PID       # Review only; add --apply to request SIGTERM
-macmaid scan --profile safe --scan-only
-macmaid analyze ~/Projects
-macmaid duplicates --path ~/Downloads --min-size 10MB
-macmaid large-files --path ~/Downloads --min-size 1GB
-macmaid smart-downloads
-macmaid browser-storage
-macmaid developer storage
-macmaid whitelist                 # List protected paths
-macmaid history
-```
-
-Destructive CLI actions require `--apply`, and non-interactive automation should also use `--yes` after reviewing the output.
-
----
-
-## What MacMaid can do
-
-- **Smart Clean** — finds safe cache/log/temp cleanup candidates.
-- **Storage Treemap** — visual folder-size map with drill-down navigation.
-- **Disk Analyzer** — incremental directory analysis without waiting for the full tree to finish.
-- **App removal review** — inventories apps and related components before removal.
-- **Memory** — tracks process memory growth, supports reviewed bulk stopping, and offers opt-in helper rules.
-- **Developer Storage** — shows Xcode, Node.js, Python, Rust, Android and Docker-related storage.
-- **Browser Storage Inspector** — separates safe browser caches from user data like sessions, cookies and local storage.
-- **Duplicate Finder** — read-only duplicate detection with no automatic deletion.
-- **Large & Old Files** — helps review large user files without auto-selecting them.
-- **Smart Downloads** — reviews installers, archives, incomplete downloads and duplicate downloads.
-- **History & restore** — records Trash moves and supports restore where possible.
-
----
+- **Smart Clean** — reviews disposable caches, logs, diagnostics, old installers and rebuildable developer data.
+- **App Uninstaller** — lists installed applications with their bundle identifiers, sizes and the exact bundle-ID-derived components they leave behind. Automated removal is unavailable because MacMaid cannot prove which package manager owns a bundle, so the view is read-only and never runs a manager command or Trash fallback.
+- **Project Purge** — searches the whole home folder for known build/dependency directories and
+  reports one only when a valid project marker sits beside it and it occupies space. Library,
+  Trash, hidden folders, version-control metadata, app/photo bundles and generated artifact
+  directories are pruned, so artifact contents are never searched for nested projects. macOS
+  controls folder access: it may ask for Desktop or Documents access, and a folder it refuses to
+  open is omitted from the result instead of guessed at; root access is never used. Projects nested
+  more than 32 directory levels below the home folder are not reported.
+- **Developer Storage** — shows Xcode, Cargo, Node.js, Python, Gradle, Bun and related caches. Generated caches are revalidated against the owning tool before cleanup.
+- **Memory & CPU** — displays process RSS, CPU and sustained growth. Graceful stop sends SIGTERM only; force stop is a separate, explicitly authorized SIGKILL.
+- **Storage Treemap** — interactive squarified treemap that shows one folder level at a time, progressively. The immediate listing is published from metadata before any subfolder is opened: files already have their allocated bytes and folders start as pending, so the canvas is usable and navigation never waits for a walk. A background worker then measures each folder's recursive allocated bytes without building the descendant tree and publishes changed rows as they finish. Completed rows rank largest first; partial, pending and unavailable folders stay visibly distinct and remain reachable through a compact list below the canvas, which is also the route to zero-byte entries and the aggregated tail. One inode set covers each displayed folder: immediate files are accounted first, then subfolders in name order, so a shared hard link is counted once and a tile is that folder's share of the listing — opening a folder changes that accounting scope, and the number is allocated space, not a guarantee of reclaimable space. While measurement is incomplete the header is a subtotal; a folder whose descendants could not all be read is partial, and one that could not be opened is not measured instead of zero. Navigation cancels a stale walk and starts at most one replacement, and stale generation, epoch or path updates can neither repaint nor re-cache. Walking back through the breadcrumbs reuses the directories this session already finished measuring; only a finished listing is retained, Scan Current, Scan Home and Cmd+R always walk the disk again, and any completed operation drops every retained listing. The listings are held in memory only and are never written to disk, and entries keep their exact native path for traversal and actions. Moving an item to Trash goes through the same review authorization, and execution revalidates the path and computes the recursive freed estimate instead of trusting the tile label; special folders and MacMaid's own data are protected.
+- **Duplicate Finder** — byte-exact SHA-256 matching with at least one copy preserved in every group.
+- **Large & Old Files** — read-only discovery of large user files; selected files move to Trash.
+- **Smart Downloads** — categorizes installers, archives, incomplete downloads and duplicate filenames.
+- **Browser Privacy** — separates disposable cache from cookies, sessions, history and other persistent site data. Only disposable cache can be selected.
+- **Health & Doctor** — reports macOS capabilities, Full Disk Access limits and local APFS snapshots.
+- **History & Recovery** — records operations and restores items still present in Trash.
+- **Settings** — English/Turkish UI, light/dark appearance, protected-path whitelist and update checks.
 
 ## Safety model
 
-MacMaid is intentionally conservative:
+MacMaid is deliberately conservative:
 
-- Run as your normal user, never as root.
-- No broad `rm -rf` style cleanup.
-- No silent deletion of documents, browser sessions, credentials, databases or app support data.
-- Cleanup paths are validated again immediately before mutation.
+- Runs only as a normal user and refuses root/sudo.
+- A scan is not authorization. Every mutation requires a fresh review plan.
+- Review tokens are short-lived, plan-bound and single-use.
+- Paths are revalidated immediately before execution.
 - Symlinked ancestors are rejected for destructive operations.
-- User-visible file cleanup normally moves items to `~/.Trash` instead of permanently deleting them.
-- Web UI mutations require localhost session/origin checks. Manual cleanup and process stopping require a fresh server-side review token; automatic helper rules require explicit stored consent.
-- macOS privacy/TCC limitations are reported; MacMaid does not bypass them.
+- File deletions use descriptor-anchored `openat`/`unlinkat` operations.
+- Trash moves use `renameatx_np` with `RENAME_EXCL`; existing Trash items are never overwritten.
+- User files and application components move to Trash where recovery is meaningful.
+- Protected paths, MacMaid configuration and audit logs are never cleanup candidates.
+- Browser cookies, sessions, history and site data are never selected.
+- A process graceful stop never escalates to SIGKILL automatically.
+- Inaccessible or incomplete scans are surfaced and cannot be used for cleanup.
 
-If MacMaid cannot prove an operation is safe, it skips or blocks it.
+If safety cannot be proven, the operation is skipped or rejected.
 
----
-
-## Web UI
-
-```sh
-macmaid ui
-```
-
-The dashboard listens only on:
-
-```text
-http://127.0.0.1:8123
-```
-
-If MacMaid is already running on that port, launching it again opens the existing session instead of crashing.
-
-### Memory
-
-The **Memory** panel shows per-process RSS, CPU, and sustained ten-minute growth so you can investigate unusual usage; growth is only a signal, and RSS is not guaranteed reclaimable memory.
-
-Stopping a process always requires review, while optional rules can send SIGTERM only to recognized Dart analysis or TypeScript server helpers after their RSS, duration, and memory-pressure limits are met. Rules never force-stop, protected or excluded processes remain untouched, and monitoring ends when MacMaid closes.
-
----
-
-## Development
+## Verification
 
 ```sh
-make sync
 make check
-make build
 ```
 
-Direct equivalents:
+This runs:
 
 ```sh
-uv run pytest
-uv run python -m compileall -q src/macmaid
-uv build
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
-The Python package lives in `src/macmaid`; bundled Web UI files live in `src/macmaid/WebUI`.
-
----
-
-## CI/CD
-
-GitHub Actions are configured to:
-
-- run tests on code changes,
-- build an Apple Silicon DMG on `main` pushes,
-- publish immutable GitHub Release assets for the version in `pyproject.toml`,
-- update the Homebrew tap when `HOMEBREW_TAP_TOKEN` is configured.
-
-The project version is the source of truth. CI creates an immutable matching release tag only to provide stable download URLs for GitHub Releases and Homebrew.
-
-Documentation-only changes such as `README.md` or other Markdown files do not trigger the CI/build workflows.
-
-To release a new version, keep all four version surfaces synchronized:
-
-```text
-pyproject.toml
-src/macmaid/__init__.py
-uv.lock
-src/macmaid/WebUI/index.html
-```
-
-then commit and push to `main`.
-
----
-
-## Uninstall
-
-Homebrew install:
+Build the application bundle and DMG with:
 
 ```sh
-brew uninstall --cask macmaid  # removes MacMaid.app
-brew uninstall macmaid         # removes the macmaid CLI command
+make build-app
+make dmg
 ```
 
-To also remove MacMaid config/log data, use Homebrew zap:
+### Sandboxed offline test run
 
 ```sh
-brew uninstall --zap --cask macmaid
+./scripts/test-sandboxed.sh
 ```
 
-Local/source install:
+The harness compiles every workspace test target with `cargo test --no-run --offline` (nothing is
+fetched and nothing runs in that phase), discovers the test executables from cargo's artifact
+messages instead of globbing stale binaries, and then runs each of them under `sandbox-exec` with
+a disposable `HOME` and `TMPDIR` below `build/test-sandbox/`. Inside that sandbox all network
+access and every write outside the fixture are denied, so scanning, review, Trash moves and
+restore are exercised against fixture data only. Doctests run inside the same boundary.
 
-```sh
-./uninstall.sh
-```
+Useful flags: `--keep` keeps the fixture for inspection, `--self-check` additionally probes that
+writes outside the fixture and outbound connections are rejected, and arguments after `--` are
+forwarded to every test executable (for example `./scripts/test-sandboxed.sh -- --nocapture`).
 
-To also remove MacMaid config/log data:
+`./scripts/test-sandboxed.sh` is defense in depth, not a substitute for the product's review,
+token and path-revalidation checks.
 
-```sh
-./uninstall.sh --purge-data
-```
+## Network boundary
 
-The uninstall script removes user-local tool installs and the local `~/Applications/MacMaid.app` created by `make prod-install`.
+Scanning, analysis and cleanup are local. Update checks contact the GitHub releases API, and
+opening the release page hands a URL to `open`; both happen only when you start them from Settings
+or with the manual update shortcut. MacMaid does not claim a zero-network or zero-telemetry
+certification.
 
----
+## Configuration and data
 
-## Compatibility
+- Preferences and whitelist: `~/.config/macmaid/`
+- Operation history: `~/Library/Logs/MacMaid/operations.jsonl`
+- Trash moves: `~/.Trash`
 
-MacMaid targets macOS 13+ and Python 3.11+. The source/dev install can run on Intel or Apple Silicon Macs. The current packaged DMG/Homebrew cask is Apple Silicon only until Intel release builds are enabled again.
-
-Some folders may require macOS privacy permissions such as Full Disk Access. MacMaid reports those limitations instead of trying to bypass system security.
-
----
+Remove the local application with `./uninstall.sh`. Add `--purge-data` to remove preferences, whitelist and history after confirmation.
 
 ## Support
 
-- **Bugs**: [open an issue](https://github.com/DevOpen-io/MacMaid/issues/new/choose) — the bug template collects `macmaid doctor` output, which covers most diagnostics.
-- **Security vulnerabilities**: report privately via [GitHub Security Advisories](https://github.com/DevOpen-io/MacMaid/security/advisories/new) — never in a public issue. See [SECURITY.md](SECURITY.md).
-- **Releases and release notes**: [GitHub Releases](https://github.com/DevOpen-io/MacMaid/releases).
+- **Bugs:** open a GitHub issue using the bug template.
+- **Security:** report privately through [GitHub Security Advisories](https://github.com/DevOpen-io/MacMaid/security/advisories/new). Do not publish a destructive-path bypass publicly.
 
-### Frequently asked
+## License
 
-**macOS says "Apple could not verify MacMaid" or "MacMaid is damaged"?**
-Packaged builds are not yet signed/notarized by Apple. Open **System Settings > Privacy & Security**, scroll to the blocked-app message, and choose **Open Anyway** — or remove the quarantine flag after verifying the download: `xattr -dr com.apple.quarantine /Applications/MacMaid.app` (or `~/Applications/MacMaid.app` for `make prod-install`). Verify the `.sha256` checksum files attached to the GitHub release first.
-
-**Some folders show "denied" or clean results look smaller than expected?**
-macOS Full Disk Access (TCC) is blocking reads. Grant it under **System Settings > Privacy & Security > Full Disk Access** — to **MacMaid.app** when using the app, or to **your terminal app** (Terminal, iTerm, …) when using the CLI/TUI. `macmaid doctor` reports the current state.
-
-**Is my Intel Mac supported?**
-The source and `install.sh`/`uv tool` installs run on Intel. The packaged DMG and Homebrew cask are currently Apple Silicon only; Intel release builds are planned post-1.0.
-
-**How do I update MacMaid?**
-Run `macmaid update` — it detects the install channel. Homebrew installs update in place (`brew upgrade [--cask] macmaid`); DMG/source installs get a link to the latest release.
-
-**Where are config and history stored?**
-`~/.config/macmaid` (whitelist, preferences) and `~/Library/Logs/MacMaid` (operation history/audit log). `brew uninstall --zap --cask macmaid` removes both on cask installs; for every other channel `./uninstall.sh --purge-data` does the same.
+MIT

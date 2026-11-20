@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
 pub const GROWTH_WINDOW_SECONDS: u64 = 120;
@@ -13,6 +14,7 @@ pub struct ProcessInfo {
     pub ppid: u32,
     pub name: String,
     pub executable: String,
+    pub application: Option<String>,
     pub rss_bytes: u64,
     pub cpu_percent: f32,
     pub category: String,
@@ -22,9 +24,14 @@ pub struct ProcessInfo {
     pub uid: Option<u32>,
 }
 
+struct ProcessHistory {
+    start_time: u64,
+    samples: Vec<(Instant, u64)>,
+}
+
 pub struct MemoryService {
     system: Mutex<System>,
-    history: Mutex<HashMap<u32, Vec<(Instant, u64)>>>,
+    history: Mutex<HashMap<u32, ProcessHistory>>,
     protected_names: HashSet<&'static str>,
 }
 
@@ -66,19 +73,28 @@ impl MemoryService {
     }
 
     pub fn snapshot(&self) -> Vec<ProcessInfo> {
-        let mut sys = self.system.lock().unwrap();
+        let mut sys = self
+            .system
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         sys.refresh_processes(ProcessesToUpdate::All, true);
 
         let now = Instant::now();
-        let mut history = self.history.lock().unwrap();
+        let mut history = self
+            .history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         // Prune old history entries
-        history.retain(|_, samples| {
-            samples.retain(|(t, _)| now.duration_since(*t).as_secs() <= GROWTH_WINDOW_SECONDS);
-            !samples.is_empty()
+        history.retain(|_, entry| {
+            entry
+                .samples
+                .retain(|(t, _)| now.duration_since(*t).as_secs() <= GROWTH_WINDOW_SECONDS);
+            !entry.samples.is_empty()
         });
 
         let mut results = Vec::new();
+        let current_uid = unsafe { libc::getuid() };
 
         for (pid, proc_) in sys.processes() {
             let raw_pid = pid.as_u32();
@@ -94,15 +110,22 @@ impl MemoryService {
             let rss = proc_.memory();
             let cpu = proc_.cpu_usage();
             let ppid = proc_.parent().map(|p| p.as_u32()).unwrap_or(0);
+            let start_time = proc_.start_time();
 
-            // Record memory sample for growth tracking
-            let samples = history.entry(raw_pid).or_default();
-            samples.push((now, rss));
+            // A reused PID must never inherit another process's growth history.
+            let entry = history.entry(raw_pid).or_insert_with(|| ProcessHistory {
+                start_time,
+                samples: Vec::new(),
+            });
+            if entry.start_time != start_time {
+                entry.start_time = start_time;
+                entry.samples.clear();
+            }
+            entry.samples.push((now, rss));
 
-            // Calculate growth slope (bytes/sec)
-            let growth_rate = if samples.len() >= 3 {
-                let first = samples.first().unwrap();
-                let last = samples.last().unwrap();
+            let growth_rate = if entry.samples.len() >= 3 {
+                let first = entry.samples.first().expect("non-empty history");
+                let last = entry.samples.last().expect("non-empty history");
                 let dur = last.0.duration_since(first.0).as_secs_f64();
                 if dur > 1.0 {
                     (last.1 as f64 - first.1 as f64) / dur
@@ -113,10 +136,13 @@ impl MemoryService {
                 0.0
             };
 
+            let uid = proc_.user_id().map(|u| **u);
             let is_protected = raw_pid == 1
+                || raw_pid == std::process::id()
                 || self.protected_names.contains(name.as_str())
                 || exe.contains("/System/Library/")
-                || exe.contains("/usr/libexec/");
+                || exe.contains("/usr/libexec/")
+                || uid.is_none_or(|process_uid| process_uid != current_uid);
 
             let category = if is_protected {
                 "protected"
@@ -137,14 +163,14 @@ impl MemoryService {
                 "system"
             };
 
-            let start_time = proc_.start_time();
-            let uid = proc_.user_id().map(|u| **u);
+            let application = application_name_for_executable(&exe);
 
             results.push(ProcessInfo {
                 pid: raw_pid,
                 ppid,
                 name,
                 executable: exe,
+                application,
                 rss_bytes: rss,
                 cpu_percent: cpu,
                 category: category.into(),
@@ -159,114 +185,93 @@ impl MemoryService {
         results
     }
 
-    pub fn terminate_process(&self, pid: u32) -> Result<(), String> {
-        self.terminate_process_checked(pid, None, false)
-    }
-
+    /// Sends exactly one reviewed signal. A graceful request never escalates to SIGKILL.
     pub fn terminate_process_checked(
         &self,
         pid: u32,
         expected_start_time: Option<u64>,
+        expected_executable: Option<&str>,
         force: bool,
     ) -> Result<(), String> {
         if pid <= 1 {
             return Err("Cannot terminate system root PID 1".into());
         }
-
-        let my_pid = std::process::id();
-        if pid == my_pid {
+        if pid == std::process::id() {
             return Err("Cannot terminate MacMaid self process".into());
         }
 
         let current_uid = unsafe { libc::getuid() };
+        if current_uid == 0 {
+            return Err("MacMaid must run as a normal user, never as root".into());
+        }
 
         {
-            let mut sys = self.system.lock().unwrap();
+            let mut sys = self
+                .system
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             sys.refresh_processes(ProcessesToUpdate::Some(&[Pid::from_u32(pid)]), true);
-            if let Some(proc_) = sys.process(Pid::from_u32(pid)) {
-                let name = proc_.name().to_string_lossy();
-                let exe = proc_
-                    .exe()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
+            let proc_ = sys
+                .process(Pid::from_u32(pid))
+                .ok_or_else(|| format!("Process with PID {pid} not found"))?;
+            let name = proc_.name().to_string_lossy();
+            let exe = proc_
+                .exe()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
 
-                if self.protected_names.contains(name.as_ref())
-                    || exe.contains("/System/Library/")
-                    || exe.contains("/usr/libexec/")
-                {
+            if self.protected_names.contains(name.as_ref())
+                || exe.contains("/System/Library/")
+                || exe.contains("/usr/libexec/")
+            {
+                return Err(format!(
+                    "Process '{name}' is protected and cannot be terminated"
+                ));
+            }
+
+            let proc_uid = proc_.user_id().map(|uid| **uid).ok_or_else(|| {
+                format!("Ownership of process '{name}' (PID {pid}) could not be verified")
+            })?;
+            if proc_uid != current_uid {
+                return Err(format!(
+                    "Process '{name}' (PID {pid}) belongs to UID {proc_uid}, not current user {current_uid}"
+                ));
+            }
+
+            if let Some(expected_time) = expected_start_time {
+                let actual_time = proc_.start_time();
+                if actual_time != expected_time {
                     return Err(format!(
-                        "Process '{name}' is protected and cannot be terminated"
+                        "Process identity changed: PID {pid} was recycled (reviewed start {expected_time} != current start {actual_time})"
                     ));
                 }
-
-                // Check process user ownership
-                if current_uid != 0 {
-                    if let Some(proc_uid) = proc_.user_id() {
-                        let proc_uid_u32: u32 = **proc_uid;
-                        if proc_uid_u32 != current_uid {
-                            return Err(format!(
-                                "Process '{name}' (PID {pid}) belongs to UID {proc_uid_u32}, not current user {current_uid}"
-                            ));
-                        }
-                    }
-                }
-
-                // Validate start_time identity to guard against PID reuse
-                if let Some(expected_time) = expected_start_time {
-                    let actual_time = proc_.start_time();
-                    if actual_time != expected_time {
-                        return Err(format!(
-                            "Process identity changed: PID {pid} was recycled (reviewed start {expected_time} != current start {actual_time})"
-                        ));
-                    }
-                }
-            } else {
-                return Err(format!("Process with PID {pid} not found"));
             }
-        }
-
-        if force {
-            // Immediate SIGKILL
-            unsafe {
-                if libc::kill(pid as i32, libc::SIGKILL) != 0 {
-                    return Err(format!("Failed to send SIGKILL to PID {pid}"));
+            if let Some(expected_executable) = expected_executable {
+                if !expected_executable.is_empty() && exe != expected_executable {
+                    return Err(format!(
+                        "Process executable changed after review: PID {pid} now runs {exe}"
+                    ));
                 }
             }
-            std::thread::sleep(Duration::from_millis(150));
-            let still_alive = unsafe { libc::kill(pid as i32, 0) == 0 };
-            if still_alive {
-                return Err(format!("PID {pid} resisted SIGKILL"));
-            }
-            return Ok(());
         }
 
-        // Send SIGTERM
-        unsafe {
-            if libc::kill(pid as i32, libc::SIGTERM) != 0 {
-                return Err(format!("Failed to send SIGTERM to PID {pid}"));
-            }
+        let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+        if unsafe { libc::kill(pid as i32, signal) } != 0 {
+            return Err(format!(
+                "Failed to send {} to PID {pid}: {}",
+                if force { "SIGKILL" } else { "SIGTERM" },
+                std::io::Error::last_os_error()
+            ));
         }
 
-        // Wait up to 1.5s for process to exit
-        for _ in 0..15 {
-            std::thread::sleep(Duration::from_millis(100));
-            let still_alive = unsafe { libc::kill(pid as i32, 0) == 0 };
-            if !still_alive {
-                return Ok(());
-            }
-        }
-
-        // Send SIGKILL
-        unsafe {
-            let _ = libc::kill(pid as i32, libc::SIGKILL);
-        }
-
-        std::thread::sleep(Duration::from_millis(200));
-        let still_alive = unsafe { libc::kill(pid as i32, 0) == 0 };
-        if still_alive {
-            Err(format!("PID {pid} resisted termination"))
-        } else {
-            Ok(())
-        }
+        Ok(())
     }
+}
+
+fn application_name_for_executable(executable: &str) -> Option<String> {
+    let marker = executable.find(".app/Contents/")?;
+    let bundle = &executable[..marker + 4];
+    Path::new(bundle)
+        .file_name()
+        .map(|name| name.to_string_lossy().trim_end_matches(".app").to_string())
 }

@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::fs_ops::rename_exclusive;
 use crate::reporting::AuditLogger;
+use crate::safety::PathSafety;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +26,9 @@ impl RecoveryCenter {
         let mut restorable = Vec::new();
 
         for record in records {
+            if record.event_type.as_deref() != Some("item") || record.status != "success" {
+                continue;
+            }
             if let (Some(trash_str), Some(orig_str)) = (&record.trash_path, &record.path) {
                 let trash_path = PathBuf::from(trash_str);
                 let exists = trash_path.exists();
@@ -52,45 +56,32 @@ impl RecoveryCenter {
         restorable
     }
 
-    pub fn restore(
-        trash_path: &Path,
-        original_path: &Path,
-        allow_copy: bool,
-    ) -> Result<PathBuf, String> {
-        if !trash_path.exists() {
+    pub fn restore(trash_path: &Path, original_path: &Path) -> Result<PathBuf, String> {
+        let verified_trash =
+            PathSafety::validate_restore_source(trash_path).map_err(|e| e.to_string())?;
+        let destination =
+            PathSafety::validate_restore_destination(original_path).map_err(|e| e.to_string())?;
+
+        if std::fs::symlink_metadata(&destination).is_ok() {
             return Err(format!(
-                "Item no longer exists in Trash: {}",
-                trash_path.display()
+                "Original path already exists: {}",
+                destination.display()
             ));
         }
 
-        let mut target_dest = original_path.to_path_buf();
-        if target_dest.exists() {
-            if !allow_copy {
-                return Err(format!(
-                    "Original path already exists: {}",
-                    original_path.display()
-                ));
-            }
-            let stem = original_path
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy();
-            let ext = original_path
-                .extension()
-                .map(|e| format!(".{}", e.to_string_lossy()))
-                .unwrap_or_default();
-            let parent = original_path.parent().unwrap_or(Path::new("/"));
-            target_dest = parent.join(format!("{stem} (restored){ext}"));
-        }
-
-        if let Some(parent) = target_dest.parent() {
-            if !parent.exists() {
-                let _ = fs::create_dir_all(parent);
-            }
-        }
-
-        fs::rename(trash_path, &target_dest).map_err(|e| e.to_string())?;
-        Ok(target_dest)
+        let authorize = || -> Result<(), crate::safety::PathSafetyError> {
+            PathSafety::validate_restore_source(&verified_trash)?;
+            PathSafety::validate_restore_destination(&destination)?;
+            Ok(())
+        };
+        rename_exclusive(&verified_trash, &destination, authorize).map_err(|e| e.to_string())?;
+        AuditLogger::default()
+            .log_restore(
+                &uuid::Uuid::new_v4().to_string(),
+                &verified_trash,
+                &destination,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(destination)
     }
 }

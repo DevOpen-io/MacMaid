@@ -113,6 +113,7 @@ fn test_authorization_extra_opt_in_required() {
         bytes: 100_000,
         version: "1.0".into(),
         brew_cask: None,
+        is_running: false,
     };
     let comps = vec![AppComponent {
         path: "/Users/test/Library/Application Support/TestApp".into(),
@@ -157,6 +158,28 @@ fn test_purge_plan_and_token() {
 }
 
 #[test]
+fn whitelist_change_invalidates_every_operation_scope() {
+    let auth = AuthorizationManager::new();
+    let artifact = ProjectArtifact {
+        name: "node_modules".into(),
+        path: "/Users/test/project/node_modules".into(),
+        project_path: "/Users/test/project".into(),
+        project_name: "project".into(),
+        bytes: 1024,
+        artifact_type: "dependencies".into(),
+    };
+    let plan = purge_plan(&[artifact]);
+    let token = auth.issue_token("purge", &plan);
+
+    auth.bump_all_generations();
+
+    assert!(matches!(
+        auth.validate_and_consume("purge", &token, &plan, false),
+        Err(AuthorizationError::StaleGeneration { .. })
+    ));
+}
+
+#[test]
 fn test_process_plan_and_token() {
     let auth = AuthorizationManager::new();
     let proc = ProcessInfo {
@@ -164,6 +187,7 @@ fn test_process_plan_and_token() {
         ppid: 1,
         name: "node".into(),
         executable: "/usr/local/bin/node".into(),
+        application: None,
         rss_bytes: 150_000_000,
         cpu_percent: 12.5,
         category: "developer".into(),

@@ -1,79 +1,134 @@
 # MacMaid Agent Rules
 
 All contributors — human or agent — must follow the engineering standard in
-[`CONTRIBUTING.md`](CONTRIBUTING.md) at the repository root. It defines the
-safety contract, refactoring rules, testing standard (including the
-mutation/fault-injection requirement), and the required verification suite.
-Read it before making changes.
+[`CONTRIBUTING.md`](CONTRIBUTING.md). Read it before making changes.
+
+MacMaid is a **Rust-only macOS desktop application**. The workspace contains:
+
+- `crates/macmaid-core` — shared domain logic and safety boundaries
+- `crates/macmaid-gui` — egui/eframe desktop presentation
+
+There is no Python runtime, localhost Web UI, CLI or TUI product surface. Do not reintroduce them.
 
 ## Mandatory Quality Gate
 
-No change is considered ready to merge if Ruff or mypy reports even a single error.
+No change is ready while any of these commands fails:
 
-Required checks:
-
-```bash
-uv run ruff check src/macmaid tests_py
-uv run mypy
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
 Rules:
 
-- Ruff result: **0 errors**
-- mypy result: **0 errors**
-- "It was already in the baseline" is not an acceptable excuse.
-- New `# type: ignore`, `noqa`, broad `Any`, `cast()`, or config exclusions must not be used to hide errors.
-- If an exception is genuinely required, it must be documented with an explicit technical reason, the narrowest possible scope, and a test.
-- Ruff/mypy scope must not be narrowed.
-- `src/macmaid` and `tests_py` must not be removed from Ruff scope.
-- mypy must continue to check the entire `src/macmaid` package.
-- If either check fails after a refactor or feature, the work is not complete.
+- Clippy warnings are errors.
+- Do not add `#[allow(...)]` to hide a real problem.
+- Do not weaken a safety test to make a change pass.
+- Do not narrow lint or test scope.
+- Critical safety changes require a regression test that fails when the guarded invariant is intentionally removed.
 
 In short:
 
-**Ruff != 0 or mypy != 0 → no merge.**
+**Clippy or tests failing → no merge.**
 
-## Shared Core Services
+## Core and UI Separation
 
-CLI, TUI, and Web/Application UI must all use the same feature and core implementations (`scanner.py`, `cleaner.py`, `analyzer.py`, `features.py`, `developer.py`, `safety.py`, `system.py`). UI layers must not contain their own business logic, filesystem traversal, disk measurement, or safety checks; they serve only as adapters/presentation over the shared core services.
+`macmaid-core` owns scanning, analysis, review planning, authorization, filesystem mutation,
+process control, application removal, project purge, recovery, reporting and configuration.
 
-- Never duplicate scanning, deletion, uninstall, purge, or analysis logic inside `cli.py`, `tui.py`, `web.py`, or `WebUI/`.
-- When a surface needs behavior the core lacks, extend the core module first, then call it from the UI layer.
-- A safety fix or feature change must land in the shared core so every surface inherits it; never fix a shared operation in only one interface.
-- Dependency direction is one-way: UI layers may import core modules, but core modules must never import `cli.py`, `tui.py`, `web.py`, or `WebUI/` code.
+`macmaid-gui` may import core modules. Core must never import GUI modules.
+
+- Never duplicate scanning, deletion, uninstall, purge or safety logic inside a view.
+- Extend the core API first, then call it from the desktop view.
+- A destructive GUI action must be staged through `OperationService`; views must not call a mutating core function directly.
+- The GUI must not reconstruct a destructive action from display strings after review.
+
+## Safety Contract
+
+Preserve these invariants:
+
+- Never run the product as root.
+- A scan is not authorization.
+- Every destructive action requires an explicit review plan and a consumed single-use token.
+- Revalidate paths, ownership, whitelist and application/process identity at execution time.
+- Reject symlinked ancestors for destructive operations.
+- Use descriptor-anchored filesystem operations.
+- Trash moves must use exclusive rename and post-condition verification.
+- Never replace a manager-owned uninstall with raw recursive deletion.
+- Graceful process stop must never automatically escalate to SIGKILL.
+- If safety cannot be proven, fail closed.
+
+Do not simplify safety-critical code to reduce line count.
+
+## Testing Standard
+
+Tests must test public behavior, not only internal helpers.
+
+Include negative tests for safety-sensitive changes, including where applicable:
+
+- symlink traversal
+- path traversal
+- ownership mismatch
+- stale or reused review token
+- changed review plan
+- missing user-data opt-in
+- PID reuse / process identity change
+- duplicate group losing every copy
+- unrecognized developer cache
+- protected application/config/log paths
+- Trash collision / restore collision
+- cancellation returning failure, not partial success
+
+Mocks and fixtures must preserve real dependency behavior. A test that cannot fail is not coverage.
+
+## UI and Localization
+
+Every user-visible string in the desktop UI must have English and Turkish entries in
+`crates/macmaid-core/src/i18n.rs` and must be rendered through `translate()`.
+
+Do not introduce untranslated labels, empty states, hints, confirmations, errors, progress text or history text.
+
+The UI must remain usable in light and dark appearance and must provide an explicit review barrier before destructive actions. Enter must never be the default destructive action.
+
+## Icons
+
+All interface icons come from `crates/macmaid-gui/src/icons.rs`.
+
+- Do not mix emoji, Unicode pictographs or unrelated icon packs into the desktop UI.
+- Add a missing icon once to the central `Icon` enum and painter.
+- Use the same semantic icon for the same action across sidebar, cards, buttons and dialogs.
 
 ## Versioning
 
-After every user-visible code change, update the release version before completing the task. MacMaid uses Semantic Versioning (`MAJOR.MINOR.PATCH`):
+After a user-visible change, update the version before completing the task. MacMaid uses Semantic Versioning:
 
-- **MAJOR**: incompatible public API/CLI/Web API changes, removed supported behavior, or a release requiring explicit migration.
-- **MINOR**: backwards-compatible user-visible features or substantial new capabilities.
-- **PATCH**: backwards-compatible bug fixes, safety fixes, UI fixes, internal improvements, and dependency-only maintenance.
+- **MAJOR**: incompatible public/UI behavior or required migration
+- **MINOR**: backwards-compatible features or substantial new capabilities
+- **PATCH**: compatible bug fixes, safety fixes, UI fixes and internal improvements
 
-For `0.x` releases, retain this policy: use `0.(MINOR + 1).0` for incompatible changes and `0.MINOR.(PATCH + 1)` for compatible fixes.
+For `0.x`, use `0.(MINOR + 1).0` for incompatible changes and `0.MINOR.(PATCH + 1)` for compatible fixes.
 
-Keep every version surface synchronized:
+Keep synchronized:
 
-- `pyproject.toml`
-- `src/macmaid/__init__.py`
-- `uv.lock`
-- `src/macmaid/WebUI/index.html`
+- `Cargo.toml` (`workspace.package.version`)
+- `Cargo.lock`
+- app bundle metadata generated at build time from `Cargo.toml`
 
-Do not hardcode the version in packaging scripts. `scripts/prod-install.sh` must read `macmaid.__version__` when writing the app bundle metadata.
+Never create, move, amend or push Git tags. The release CI job creates the immutable
+`v<version>` tag.
 
-The project version remains the sole versioning source. Agents must never create, amend, force-update, or push local Git tags. The release CI job alone creates one immutable `v<project-version>` tag for GitHub Release asset URLs and Homebrew-tap downloads. If that tag already points to another commit, bump the project version; never move the tag.
+## Verification Before Reporting Completion
 
-Add or update release-facing tests when version surfaces change, and verify the relevant test suite before reporting completion.
+Run and report:
 
-## UI Localization
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+./scripts/build-macos-app.sh
+```
 
-Every user-visible string added or changed in the TUI or Web UI must have Turkish and English translations. Add both entries to the shared localization catalog and render the string through the existing localization helper; do not introduce untranslated UI copy, including empty states, hints, confirmations, errors, progress, and history text.
+Also run `./scripts/create-dmg.sh` when packaging behavior changed.
 
-## Web UI Icons
-
-All user-interface icons come from the shared `SF_SYMBOLS` catalog in `src/macmaid/WebUI/app.js`, named after the Apple SF Symbols they approximate (`gearshape`, `trash`, `memorychip`, `magnifyingglass`, …). SF Symbols itself cannot be embedded in a web surface, so each entry is a hand-drawn monochrome SVG approximation rendered through the shared `sfSymbol()` helper and hydrated from `data-icon` attributes.
-
-- Do not mix emoji, Unicode glyphs, or unrelated icon packs for UI actions/navigation/status indicators.
-- When a new icon is needed, add it once to `SF_SYMBOLS` and reference it by name — never hardcode per-surface icon choices.
-- Keep names aligned with real SF Symbol semantics so the same action maps to the same symbol everywhere (sidebar, cards, buttons, modals, Memory UI).
-- Terminal surfaces (CLI/TUI) use plain text and ASCII status markers (`+`, `x`, `!`, `~`, `.`, `*`); do not add Unicode icon glyphs there.
+Do not claim a release is ready without a successful application-bundle build and a manual smoke test of scan → review → cancel, and scan → review → execute on a disposable target.

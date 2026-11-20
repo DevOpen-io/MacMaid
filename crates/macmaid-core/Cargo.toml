@@ -11,6 +11,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 libc = { workspace = true }
 sha2 = { workspace = true }
+hmac = { workspace = true }
 uuid = { workspace = true }
 glob = { workspace = true }
 chrono = { workspace = true }

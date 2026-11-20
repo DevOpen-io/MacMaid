@@ -84,7 +84,12 @@ impl PathSafety {
             home.join("Library/DiagnosticReports"),
             home.join("Library/Saved Application State"),
             home.join("Library/Developer/Xcode/DerivedData"),
+            home.join("Library/Developer/Xcode/iOS DeviceSupport"),
             home.join("Library/Developer/CoreSimulator/Caches"),
+            home.join("Library/Caches/pip"),
+            home.join("Library/Caches/pypoetry"),
+            home.join(".cache/pip"),
+            home.join(".cache/pypoetry"),
             home.join(".npm"),
             home.join(".gradle/caches"),
             home.join(".m2/repository"),
@@ -218,7 +223,85 @@ impl PathSafety {
         }
 
         Self::reject_symlink_ancestors(&path)?;
+        let _ = Self::require_user_owned_entry(&path)?;
         Ok(path)
+    }
+
+    pub fn validate_download_candidate(raw: impl AsRef<Path>) -> Result<PathBuf, PathSafetyError> {
+        let path = Self::lexical(raw)?;
+        let home = dirs_home()
+            .ok_or_else(|| PathSafetyError::EmptyOrSuspicious("no home directory".into()))?;
+        let downloads = home.join("Downloads");
+        if !path.starts_with(&downloads) || path == downloads {
+            return Err(PathSafetyError::OutsideTrashRoots(path));
+        }
+        Self::reject_symlink_ancestors(&path)?;
+        let meta = Self::require_user_owned_entry(&path)?;
+        if meta.is_dir() {
+            return Err(PathSafetyError::EmptyOrSuspicious(
+                "download cleanup only accepts files".into(),
+            ));
+        }
+        Ok(path)
+    }
+
+    pub fn validate_user_file_candidate(raw: impl AsRef<Path>) -> Result<PathBuf, PathSafetyError> {
+        let path = Self::validate_analyzer_candidate(raw)?;
+        let meta = Self::require_user_owned_entry(&path)?;
+        if meta.is_dir() {
+            return Err(PathSafetyError::EmptyOrSuspicious(
+                "file cleanup only accepts regular files".into(),
+            ));
+        }
+        Ok(path)
+    }
+
+    pub fn validate_restore_source(raw: impl AsRef<Path>) -> Result<PathBuf, PathSafetyError> {
+        let path = Self::lexical(raw)?;
+        let home = dirs_home()
+            .ok_or_else(|| PathSafetyError::EmptyOrSuspicious("no home directory".into()))?;
+        let trash = home.join(".Trash");
+        if !path.starts_with(&trash) || path == trash {
+            return Err(PathSafetyError::OutsideTrashRoots(path));
+        }
+        Self::reject_symlink_ancestors(&path)?;
+        let _ = Self::require_user_owned_entry(&path)?;
+        Ok(path)
+    }
+
+    pub fn validate_restore_destination(raw: impl AsRef<Path>) -> Result<PathBuf, PathSafetyError> {
+        let path = Self::lexical(raw)?;
+        let home = dirs_home()
+            .ok_or_else(|| PathSafetyError::EmptyOrSuspicious("no home directory".into()))?;
+        if !path.starts_with(&home) || path == home {
+            return Err(PathSafetyError::EmptyOrSuspicious(
+                "restore destination must be below the current user's home".into(),
+            ));
+        }
+        Self::reject_symlink_ancestors(&path)?;
+        let parent = path.parent().ok_or_else(|| {
+            PathSafetyError::EmptyOrSuspicious("destination has no parent".into())
+        })?;
+        let meta = std::fs::symlink_metadata(parent)
+            .map_err(|_| PathSafetyError::TargetUnavailable(parent.to_path_buf()))?;
+        let uid = unsafe { libc::getuid() };
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+            return Err(PathSafetyError::NotOwnedByCurrentUser(parent.to_path_buf()));
+        }
+        Ok(path)
+    }
+
+    fn require_user_owned_entry(path: &Path) -> Result<std::fs::Metadata, PathSafetyError> {
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|_| PathSafetyError::TargetUnavailable(path.to_path_buf()))?;
+        let uid = unsafe { libc::getuid() };
+        if meta.file_type().is_symlink() {
+            return Err(PathSafetyError::SymlinkedAncestor(path.to_path_buf()));
+        }
+        if meta.uid() != uid {
+            return Err(PathSafetyError::NotOwnedByCurrentUser(path.to_path_buf()));
+        }
+        Ok(meta)
     }
 
     pub fn validate_analyzer_candidate(raw: impl AsRef<Path>) -> Result<PathBuf, PathSafetyError> {
@@ -253,6 +336,21 @@ impl PathSafety {
         let home_library = home.join("Library");
         if path.starts_with(&home_library) {
             return Err(PathSafetyError::ProtectedLibraryContent(path));
+        }
+
+        let protected_roots = [
+            home.join(".ssh"),
+            home.join(".gnupg"),
+            home.join(".aws"),
+            home.join(".config"),
+            home.join("Library/Logs/MacMaid"),
+            home.join(".Trash"),
+        ];
+        if protected_roots
+            .iter()
+            .any(|root| path == *root || path.starts_with(root))
+        {
+            return Err(PathSafetyError::ProtectedPath(path));
         }
 
         if let Ok(rel) = path.strip_prefix(&home) {
@@ -321,7 +419,7 @@ impl PathSafety {
                     .components()
                     .map(|c| c.as_os_str().to_string_lossy().to_string())
                     .collect();
-                if parts.len() == 2 {
+                if parts.len() >= 2 {
                     let profile = &parts[0];
                     let leaf = &parts[1];
                     let valid_profile = profile == "Default"
@@ -361,14 +459,10 @@ impl PathSafety {
 
         for name in &app_names {
             let app_root = home.join("Library/Application Support").join(name);
-            if let Some(parent) = path.parent() {
-                if parent == app_root {
-                    if let Some(file_name) = path.file_name() {
-                        let name_str = file_name.to_string_lossy();
-                        if app_leaves.contains(&name_str.as_ref()) {
-                            return true;
-                        }
-                    }
+            for leaf in app_leaves {
+                let allowed_root = app_root.join(leaf);
+                if path == allowed_root || path.starts_with(&allowed_root) {
+                    return true;
                 }
             }
         }
@@ -379,6 +473,23 @@ impl PathSafety {
 
 pub fn dirs_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// Refuse a Trash target whose native path cannot be written back losslessly.
+///
+/// The review plan, the audit record and the History restore path all carry strings. A non-UTF-8
+/// name would be flattened by `to_string_lossy` into a path that is not the one the user reviewed,
+/// and a successful move could not be restored to its exact original name. Until review and
+/// recovery can represent such a path, every Trash boundary fails closed instead of authorizing a
+/// lossy move — before anything is moved and before any authorization is asked for.
+pub fn require_utf8_trash_target(path: &Path) -> Result<(), String> {
+    if path.to_str().is_none() {
+        return Err(format!(
+            "Trash requires a UTF-8 target path: {}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 pub fn manual_cache_allowed(manager: &str, path: &Path) -> bool {
