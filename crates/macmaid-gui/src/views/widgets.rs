@@ -1,3 +1,4 @@
+use crate::icons::{icon, icon_badge, Icon};
 use crate::scan_progress::ActiveScan;
 use crate::theme::ThemeMode;
 use eframe::egui::{self, Color32, RichText};
@@ -84,6 +85,289 @@ pub fn page_header(
     clicked
 }
 
+/// Page header featuring a CleanMyMac-style colored module icon badge derived from [`NavTab`].
+pub fn page_header_with_icon(
+    ui: &mut egui::Ui,
+    theme: &ThemeMode,
+    tab: crate::views::sidebar::NavTab,
+    title: &str,
+    subtitle: &str,
+    action_label: &str,
+    action_enabled: bool,
+) -> bool {
+    let tint = tab.accent_color(theme);
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let button = action_button(theme, action_label, action_enabled, tint);
+            clicked = ui.add_enabled(action_enabled, button).clicked();
+            ui.add_space(12.0);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                icon_badge(ui, tab.icon(), tint.gamma_multiply(0.18), tint, 36.0);
+                ui.add_space(10.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(title)
+                            .size(19.0)
+                            .strong()
+                            .color(theme.text_primary()),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(subtitle)
+                                .size(11.5)
+                                .color(theme.text_secondary()),
+                        )
+                        .truncate(),
+                    );
+                });
+            });
+        });
+    });
+    clicked
+}
+
+/// Compact pill badge with rounded corners and balanced padding.
+pub fn badge_pill(ui: &mut egui::Ui, fill: Color32, text_color: Color32, label: &str) {
+    let text = RichText::new(label).size(10.5).strong().color(text_color);
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Small,
+    );
+    let pad = egui::vec2(8.0, 3.0);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + pad * 2.0, egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(10), fill);
+    ui.painter().galley(rect.min + pad, galley, text_color);
+}
+
+/// Horizontal row of CCleaner/CleanMyMac trust assurance pills showing active safety guarantees.
+pub fn safety_assurance_strip(
+    ui: &mut egui::Ui,
+    theme: &ThemeMode,
+    items: &[(Icon, Color32, &str)],
+) {
+    egui::Frame::NONE
+        .fill(theme.elevated_bg())
+        .corner_radius(theme.corner_radius_sm())
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (index, (icon_kind, tint, text)) in items.iter().enumerate() {
+                    if index > 0 {
+                        ui.add_space(8.0);
+                    }
+                    icon(ui, *icon_kind, *tint, 13.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(*text)
+                                .size(11.0)
+                                .color(theme.text_secondary()),
+                        )
+                        .truncate(),
+                    );
+                }
+            });
+        });
+}
+
+/// Compact summary metric card for view headers (e.g. Recoverable Size, Items Selected, Savings).
+pub fn metric_card(
+    ui: &mut egui::Ui,
+    theme: &ThemeMode,
+    icon_kind: Icon,
+    tint: Color32,
+    title: &str,
+    value: &str,
+    subtitle: &str,
+) {
+    card_frame(theme, 10).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            icon_badge(ui, icon_kind, tint.gamma_multiply(0.18), tint, 30.0);
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(title)
+                            .size(10.5)
+                            .color(theme.text_secondary()),
+                    )
+                    .truncate(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(value)
+                            .size(15.0)
+                            .strong()
+                            .color(theme.text_primary()),
+                    )
+                    .truncate(),
+                );
+                if !subtitle.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(subtitle)
+                                .size(10.0)
+                                .color(theme.text_secondary()),
+                        )
+                        .truncate(),
+                    );
+                }
+            });
+        });
+    });
+}
+
+/// Multi-segment capacity bar (enforces minimum height >= 6.0 so scan progress detection never
+/// mistakes static storage bars for an active indeterminate progress bar).
+pub fn segmented_bar(
+    ui: &mut egui::Ui,
+    theme: &ThemeMode,
+    segments: &[(f32, Color32, &str)],
+    height: f32,
+) {
+    let bar_height = height.max(6.0);
+    let width = ui.available_width().max(24.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, bar_height), egui::Sense::hover());
+    let radius = (bar_height * 0.5).round().clamp(3.0, 8.0) as u8;
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(radius), theme.bg());
+
+    let mut x = rect.left();
+    for (fraction, color, _) in segments {
+        let clamped = fraction.clamp(0.0, 1.0);
+        if clamped <= 0.0 {
+            continue;
+        }
+        let seg_width = ((rect.width() * clamped).max(3.0)).min(rect.right() - x);
+        if seg_width <= 0.0 {
+            break;
+        }
+        let seg_rect =
+            egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(seg_width, bar_height));
+        ui.painter()
+            .rect_filled(seg_rect, egui::CornerRadius::same(radius), *color);
+        x += seg_width + 1.5;
+        if x >= rect.right() {
+            break;
+        }
+    }
+
+    let tooltip_lines: Vec<String> = segments
+        .iter()
+        .filter(|(frac, _, label)| *frac > 0.0 && !label.is_empty())
+        .map(|(_, _, label)| (*label).to_string())
+        .collect();
+    if !tooltip_lines.is_empty() {
+        response.on_hover_text(tooltip_lines.join("\n"));
+    }
+}
+
+/// Properties for rendering [`circular_scan_gauge`].
+pub struct ScanGaugeProps<'a> {
+    pub accent: Color32,
+    pub fraction: Option<f32>,
+    pub center_top: &'a str,
+    pub center_bottom: &'a str,
+    pub scanning: bool,
+    pub radius: f32,
+}
+
+/// CleanMyMac-style circular scan hero ring displaying scan animation or reclaimable total.
+pub fn circular_scan_gauge(ui: &mut egui::Ui, theme: &ThemeMode, props: ScanGaugeProps<'_>) {
+    let ScanGaugeProps {
+        accent,
+        fraction,
+        center_top,
+        center_bottom,
+        scanning,
+        radius,
+    } = props;
+    let side = radius * 2.0 + 16.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+    let painter = ui.painter();
+    let center = rect.center();
+
+    // Subtle glow fill + track ring
+    painter.circle_filled(center, radius, accent.gamma_multiply(0.08));
+    painter.circle_stroke(
+        center,
+        radius,
+        egui::Stroke::new(6.0_f32, theme.elevated_bg()),
+    );
+
+    let steps = 48usize;
+    let time = ui.input(|input| input.time);
+    let (start_angle, sweep_angle) = if scanning {
+        let spin = (time * 2.2) as f32;
+        (spin, std::f32::consts::TAU * 0.34)
+    } else if let Some(frac) = fraction {
+        (
+            -std::f32::consts::FRAC_PI_2,
+            std::f32::consts::TAU * frac.clamp(0.03, 1.0),
+        )
+    } else {
+        (-std::f32::consts::FRAC_PI_2, std::f32::consts::TAU)
+    };
+
+    let arc_color = if scanning || fraction.is_some() {
+        accent
+    } else {
+        theme.text_secondary().gamma_multiply(0.45)
+    };
+    let points: Vec<egui::Pos2> = (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            let angle = start_angle + sweep_angle * t;
+            center + egui::vec2(angle.cos(), angle.sin()) * radius
+        })
+        .collect();
+    painter.add(egui::Shape::line(
+        points,
+        egui::Stroke::new(6.0_f32, arc_color),
+    ));
+
+    // Center typography
+    let top_galley = egui::WidgetText::from(
+        RichText::new(center_top)
+            .size(16.0)
+            .strong()
+            .color(theme.text_primary()),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        radius * 1.65,
+        egui::TextStyle::Body,
+    );
+    let bottom_galley = egui::WidgetText::from(
+        RichText::new(center_bottom)
+            .size(9.5)
+            .color(theme.text_secondary()),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        radius * 1.72,
+        egui::TextStyle::Small,
+    );
+
+    let total_text_h = top_galley.size().y + 2.0 + bottom_galley.size().y;
+    let top_pos = egui::pos2(
+        center.x - top_galley.size().x * 0.5,
+        center.y - total_text_h * 0.5,
+    );
+    let bottom_pos = egui::pos2(
+        center.x - bottom_galley.size().x * 0.5,
+        top_pos.y + top_galley.size().y + 2.0,
+    );
+    painter.galley(top_pos, top_galley, theme.text_primary());
+    painter.galley(bottom_pos, bottom_galley, theme.text_secondary());
+}
+
 pub fn status_banner(
     ui: &mut egui::Ui,
     theme: &ThemeMode,
@@ -109,6 +393,17 @@ pub fn status_banner(
                     }
                     ui.add_space(8.0);
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        icon(
+                            ui,
+                            if is_error {
+                                Icon::AlertTriangle
+                            } else {
+                                Icon::CheckCircle
+                            },
+                            color,
+                            14.0,
+                        );
+                        ui.add_space(4.0);
                         ui.add(
                             egui::Label::new(RichText::new(message).color(color).size(11.5)).wrap(),
                         );
@@ -131,6 +426,46 @@ pub fn empty_state(ui: &mut egui::Ui, theme: &ThemeMode, message: &str, loading:
                 .size(13.0)
                 .color(theme.text_secondary()),
         );
+    });
+}
+
+/// Guided empty state with a tinted circular/rounded module icon badge, title, and description.
+pub fn rich_empty_state(
+    ui: &mut egui::Ui,
+    theme: &ThemeMode,
+    icon_kind: Icon,
+    tint: Color32,
+    title: &str,
+    body: &str,
+    loading: bool,
+) {
+    let max_width = ui.available_width().max(120.0);
+    ui.vertical_centered(|ui| {
+        ui.set_max_width(max_width);
+        ui.add_space(36.0);
+        if loading {
+            ui.spinner();
+        } else {
+            icon_badge(ui, icon_kind, tint.gamma_multiply(0.16), tint, 48.0);
+        }
+        ui.add_space(12.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(title)
+                    .size(15.0)
+                    .strong()
+                    .color(theme.text_primary()),
+            )
+            .wrap(),
+        );
+        if !body.is_empty() {
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(RichText::new(body).size(12.0).color(theme.text_secondary()))
+                    .wrap(),
+            );
+        }
+        ui.add_space(20.0);
     });
 }
 
@@ -159,10 +494,13 @@ pub fn summary_bar(
                                     .color(theme.accent())
                                     .strong(),
                             );
-                            ui.label(
-                                RichText::new(detail)
-                                    .size(11.0)
-                                    .color(theme.text_secondary()),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(detail)
+                                        .size(11.0)
+                                        .color(theme.text_secondary()),
+                                )
+                                .truncate(),
                             );
                         });
                     });
@@ -217,9 +555,6 @@ pub fn scan_progress_indicator(
             let shown = translate(path, language);
             let font_id = egui::FontId::proportional(10.0);
             let color = theme.text_secondary();
-            // The strip is one row wide, so a deep path has to lose characters. It loses them from
-            // the front: the tail carries the file or folder that names the work, and the full path
-            // stays one hover away.
             let fitted = fit_tail(ui, shown, &font_id, color, ui.available_width());
             ui.add(egui::Label::new(RichText::new(fitted).font(font_id).color(color)).truncate())
                 .on_hover_text(shown);
@@ -229,8 +564,7 @@ pub fn scan_progress_indicator(
 }
 
 /// Shortens `text` from the front until it fits `width`, keeping the identifying tail and marking
-/// the cut with a leading ellipsis. A label that truncates the end instead spends the whole row on
-/// parent folders and hides the file name the row exists to show.
+/// the cut with a leading ellipsis.
 fn fit_tail(
     ui: &egui::Ui,
     text: &str,
@@ -256,7 +590,6 @@ fn fit_tail(
         fitted.extend(&characters[start..]);
         fitted
     };
-    // The widest fitting suffix lies between "everything is hidden" and "nothing is hidden".
     let mut narrow = 0usize;
     let mut fitting = characters.len();
     while narrow + 1 < fitting {
@@ -267,15 +600,13 @@ fn fit_tail(
             narrow = middle;
         }
     }
-    // Glyph fitting is not perfectly monotonic, so settle on a suffix that really fits.
     while fitting < characters.len() && measure(&candidate(fitting)) > width {
         fitting += 1;
     }
     candidate(fitting)
 }
 
-/// A track with one accent segment ping-ponging across it. The segment position is a function of
-/// the frame time, so repeated frames show motion without any timer of its own.
+/// A track with one accent segment ping-ponging across it.
 fn indeterminate_bar(ui: &mut egui::Ui, theme: &ThemeMode, time: f64) {
     let width = ui.available_width().max(1.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 3.0), egui::Sense::hover());

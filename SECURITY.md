@@ -38,10 +38,11 @@ The following are never generic deletion targets:
 - `/bin`, `/sbin`, `/usr`, `/etc`, `/var`, `/private`
 - the current user's home directory itself
 - `~/Desktop`, `~/Documents`, `~/Downloads`, `~/Library`, `~/Applications` as whole directories
-- `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`
+- `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.kube`, `~/.docker`, `~/.azure`, `~/.gcloud`, `~/.terraform.d`, `~/.password-store`, `~/.local/share/keyrings`, `~/.1password`, `~/.bitwarden`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`, `~/.git-credentials`, `~/.vault-token`
 - `~/.config/macmaid` and `~/Library/Logs/MacMaid`
-- arbitrary Application Support, Preferences, Containers, credentials or system databases
-- browser cookies, sessions, history, IndexedDB, local storage and other persistent site data
+- arbitrary Application Support, Preferences, Containers, `.app`, `.photoslibrary`, `.photolibrary`, `.musiclibrary`, `.tvlibrary`, `.bundle`, `.framework`, `.keychain`, `.keychain-db`, credentials or system databases
+- browser cookies, sessions, history, IndexedDB, local storage, logins and other persistent site data
+- iCloud dataless placeholders and non-UTF-8 or dangling-symlink paths
 
 Additional rules:
 
@@ -64,6 +65,12 @@ Additional rules:
 - Force stop is a separate review with SIGKILL.
 - Process identity is bound to PID plus kernel start time to detect PID reuse.
 - Process ownership must be verifiable; missing metadata fails closed.
+- Process running checks use exact `sysinfo` process name and `.app/Contents/` executable path matching instead of broad `pgrep -f` pattern matching, and critical macOS daemons (`ssh-agent`, `gpg-agent`, `securityd`, `trustd`, `cfprefsd`, `mds`, `cloudd`, etc.) are always protected.
+
+## Symlink, duplicate and audit guards
+
+- Config directories, audit logs, and `~/.Trash` are validated using `symlink_metadata` so dangling symlinks fail closed.
+- Duplicate hashing opens files with `O_NOFOLLOW`, reads fixed prefixes cleanly, skips iCloud dataless placeholders, and enforces `Config` protection rules before returning candidates.
 
 ## Snapshot safety
 

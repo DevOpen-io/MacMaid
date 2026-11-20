@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cancellation::CancellationToken;
 use crate::cleaner::Cleaner;
+use crate::config::{Config, ProtectionRules};
 use crate::safety::{dirs_home, PathSafety};
 use crate::scan_utils::is_excluded_directory;
 use crate::system::size_of;
@@ -31,16 +32,27 @@ const ARTIFACT_NAMES: &[(&str, &str)] = &[
     (".nuxt", "build"),
 ];
 
-/// Markers that authorize reporting an artifact beside them. Discovery and the execution-time
-/// `validate_project_artifact` check must agree on this list.
-const PROJECT_MARKERS: &[&str] = &[
-    "Cargo.toml",
+const NODE_MARKERS: &[&str] = &["package.json"];
+const TARGET_MARKERS: &[&str] = &["Cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts"];
+const VENV_MARKERS: &[&str] = &[
+    "pyproject.toml",
+    "requirements.txt",
+    "setup.py",
+    "setup.cfg",
+    "Pipfile",
+];
+const BUILD_DIST_MARKERS: &[&str] = &[
     "package.json",
     "pyproject.toml",
-    "go.mod",
+    "setup.py",
+    "Cargo.toml",
     "pom.xml",
     "build.gradle",
-    ".git",
+    "build.gradle.kts",
+    "CMakeLists.txt",
+    "pubspec.yaml",
+    "Makefile",
+    "Package.swift",
 ];
 
 /// Directory levels below a scan root that discovery visits. Generated artifact directories are
@@ -87,6 +99,9 @@ impl ProjectPurgeManager {
     where
         F: FnMut(usize, &str, PurgePhase),
     {
+        let Ok(protection_rules) = Config::default().load_protection_rules() else {
+            return Vec::new();
+        };
         let mut artifacts = Vec::new();
         let mut scanned: usize = 0;
 
@@ -96,6 +111,7 @@ impl ProjectPurgeManager {
             };
             Self::scan_root(
                 &root,
+                &protection_rules,
                 cancellation,
                 &mut scanned,
                 &mut artifacts,
@@ -153,6 +169,7 @@ impl ProjectPurgeManager {
 
     fn scan_root<F>(
         root: &Path,
+        protection_rules: &ProtectionRules,
         cancellation: Option<&CancellationToken>,
         scanned: &mut usize,
         artifacts: &mut Vec<ProjectArtifact>,
@@ -196,22 +213,27 @@ impl ProjectPurgeManager {
                     .iter()
                     .find(|(candidate, _)| name.as_ref() == *candidate)
                 {
-                    if let Some(artifact) = Self::detect_artifact(
-                        &path,
-                        &name,
-                        artifact_type,
-                        cancellation,
-                        *scanned,
-                        progress,
-                    ) {
-                        artifacts.push(artifact);
+                    if !protection_rules.protects_checked(&path) {
+                        if let Some(artifact) = Self::detect_artifact(
+                            &path,
+                            &name,
+                            artifact_type,
+                            cancellation,
+                            *scanned,
+                            progress,
+                        ) {
+                            artifacts.push(artifact);
+                        }
                     }
                     // Prune every generated directory, valid or not, so build and dependency
                     // internals are never walked and never reported as a second project.
                     continue;
                 }
 
-                if depth + 1 >= MAX_DISCOVERY_DEPTH || is_excluded_directory(&path) {
+                if depth + 1 >= MAX_DISCOVERY_DEPTH
+                    || is_excluded_directory(&path)
+                    || protection_rules.protects_checked(&path)
+                {
                     continue;
                 }
                 pending.push((path, depth + 1));
@@ -263,28 +285,73 @@ impl ProjectPurgeManager {
     }
 
     fn find_project_root(artifact_path: &Path) -> Option<PathBuf> {
-        let home = dirs_home();
-        let mut curr = artifact_path.parent();
-        while let Some(parent) = curr {
-            for marker in PROJECT_MARKERS {
-                if parent.join(marker).exists() {
-                    return Some(parent.to_path_buf());
+        let home = dirs_home().and_then(|h| PathSafety::lexical(h).ok())?;
+        let parent = artifact_path.parent()?;
+        if parent == home || !parent.starts_with(&home) {
+            return None;
+        }
+        let artifact_name = artifact_path.file_name()?.to_string_lossy();
+
+        let has_marker_file = |dir: &Path, markers: &[&str]| {
+            markers.iter().any(|marker| {
+                std::fs::symlink_metadata(dir.join(marker))
+                    .map(|meta| meta.is_file())
+                    .unwrap_or(false)
+            })
+        };
+
+        let matched = match artifact_name.as_ref() {
+            "node_modules" | ".next" | ".nuxt" => has_marker_file(parent, NODE_MARKERS),
+            "target" => has_marker_file(parent, TARGET_MARKERS),
+            ".venv" | "venv" => has_marker_file(parent, VENV_MARKERS),
+            "build" | "dist" => has_marker_file(parent, BUILD_DIST_MARKERS),
+            "__pycache__" => {
+                if has_marker_file(parent, VENV_MARKERS) {
+                    true
+                } else {
+                    let has_py_sibling = std::fs::read_dir(parent)
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Result::ok)
+                        .any(|entry| {
+                            entry.file_type().is_ok_and(|ft| ft.is_file())
+                                && entry.path().extension().is_some_and(|ext| ext == "py")
+                        });
+                    if !has_py_sibling {
+                        false
+                    } else {
+                        let mut curr = parent.parent();
+                        let mut found = false;
+                        while let Some(ancestor) = curr {
+                            if ancestor == home || !ancestor.starts_with(&home) {
+                                break;
+                            }
+                            if has_marker_file(ancestor, VENV_MARKERS)
+                                || std::fs::symlink_metadata(ancestor.join(".git")).is_ok()
+                            {
+                                found = true;
+                                break;
+                            }
+                            curr = ancestor.parent();
+                        }
+                        found
+                    }
                 }
             }
-            if parent == Path::new("/") || home.as_deref() == Some(parent) {
-                break;
-            }
-            curr = parent.parent();
-        }
-        None
+            _ => false,
+        };
+
+        matched.then(|| parent.to_path_buf())
     }
 
     pub fn validate_project_artifact(
         raw: &Path,
     ) -> Result<PathBuf, crate::safety::PathSafetyError> {
         let path = crate::safety::PathSafety::lexical(raw)?;
-        let home = crate::safety::dirs_home()
+        let raw_home = crate::safety::dirs_home()
             .ok_or_else(|| crate::safety::PathSafetyError::EmptyOrSuspicious("no home".into()))?;
+        let home = crate::safety::PathSafety::lexical(raw_home)?;
         if path == home || !path.starts_with(&home) {
             return Err(crate::safety::PathSafetyError::OutsideCleanupRoots(path));
         }
@@ -292,6 +359,12 @@ impl ProjectPurgeManager {
             return Err(crate::safety::PathSafetyError::ProtectedLibraryContent(
                 path,
             ));
+        }
+        let parent = path.parent().ok_or_else(|| {
+            crate::safety::PathSafetyError::EmptyOrSuspicious("no artifact parent".into())
+        })?;
+        if parent == home || Self::crosses_walker_exclusion(parent, &home) {
+            return Err(crate::safety::PathSafetyError::OutsideCleanupRoots(path));
         }
         let name = path
             .file_name()
@@ -306,6 +379,9 @@ impl ProjectPurgeManager {
             return Err(crate::safety::PathSafetyError::EmptyOrSuspicious(
                 "path is not a recognized project artifact".into(),
             ));
+        }
+        if Config::default().is_protected(&path).unwrap_or(true) {
+            return Err(crate::safety::PathSafetyError::ProtectedPath(path));
         }
         crate::safety::PathSafety::reject_symlink_ancestors(&path)?;
         let meta = std::fs::symlink_metadata(&path)

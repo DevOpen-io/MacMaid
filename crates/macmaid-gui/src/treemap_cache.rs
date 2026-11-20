@@ -10,10 +10,11 @@
 //! retained with its issues.
 //!
 //! The cache holds no authorization, no review plan and no token, and it never shortens a walk the
-//! user asked for: an explicit `Scan Current`, `Scan Home`, Cmd+R or the refresh after an operation
-//! always walks the disk again. Nothing is persisted — every entry dies with the process — and any
-//! operation that completed drops the whole cache, including the walks that were already in flight
-//! when it did.
+//! user asked for: an explicit `Scan Current`, `Scan Home` or `Cmd+R` always walks the disk again.
+//! Nothing is persisted — every entry dies with the process — and any operation that completed either
+//! patches cached/visible listings in place when every whole removed entry and its byte delta can
+//! be accounted for cleanly with zero failures or skips, or drops the affected/entire cache to fail
+//! closed.
 //!
 //! Retention is bounded twice over: by how many directories are kept, and by how many entries those
 //! directories hold together. A listing wider than one entry may retain is shown for the walk that
@@ -22,6 +23,7 @@
 use macmaid_core::analyzer::{
     sort_entries_for_display, DirectoryEntry, DirectoryListing, EntryMeasurement, MeasurementState,
 };
+use macmaid_core::operations::RemovedEntryRecord;
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -174,6 +176,120 @@ impl TreemapListing {
                 .map(|(index, entry)| (entry.path.clone(), index)),
         );
     }
+
+    /// Apply a verified whole-entry removal to a listing rooted at `dir_path`.
+    ///
+    /// Fails closed (`TreemapPatchOutcome::Evict`) whenever the listing cannot prove how the removal
+    /// changed its children (unfinished/failed walk, deleted subtree, entry inside `~/.Trash`, or an
+    /// incomplete/missing child).
+    pub fn apply_removed_entry(
+        &mut self,
+        dir_path: &Path,
+        removed: &RemovedEntryRecord,
+        resolved_bytes: Option<u64>,
+        trash_dir: Option<&Path>,
+    ) -> TreemapPatchOutcome {
+        if !self.complete || self.walk_failed {
+            return TreemapPatchOutcome::Evict;
+        }
+        if dir_path == removed.path.as_path() || dir_path.starts_with(&removed.path) {
+            return TreemapPatchOutcome::Evict;
+        }
+        if removed.moved_to_trash
+            && trash_dir.is_some_and(|trash| dir_path == trash || dir_path.starts_with(trash))
+        {
+            return TreemapPatchOutcome::Evict;
+        }
+
+        let is_direct_parent = removed.path.parent() == Some(dir_path);
+        let is_strict_ancestor = !is_direct_parent && removed.path.starts_with(dir_path);
+        let is_trash_parent =
+            removed.moved_to_trash && trash_dir.and_then(Path::parent) == Some(dir_path);
+
+        if !is_direct_parent && !is_strict_ancestor && !is_trash_parent {
+            return TreemapPatchOutcome::Unaffected;
+        }
+
+        if self.path_index.len() != self.entries.len() {
+            self.rebuild_index();
+        }
+
+        let mut delta = resolved_bytes;
+        let mut mutated = false;
+
+        if is_direct_parent {
+            let Some(index) = self.path_index.get(&removed.path).copied() else {
+                return TreemapPatchOutcome::Evict;
+            };
+            let Some(existing) = self.entries.get(index) else {
+                return TreemapPatchOutcome::Evict;
+            };
+            if existing.state != MeasurementState::Complete {
+                return TreemapPatchOutcome::Evict;
+            }
+            let removed_entry = Arc::make_mut(&mut self.entries).remove(index);
+            delta = Some(removed_entry.bytes);
+            mutated = true;
+        }
+
+        if is_strict_ancestor {
+            let Some(bytes) = delta else {
+                return TreemapPatchOutcome::Evict;
+            };
+            let Some(child) = Arc::make_mut(&mut self.entries)
+                .iter_mut()
+                .find(|entry| removed.path.starts_with(&entry.path))
+            else {
+                return TreemapPatchOutcome::Evict;
+            };
+            if matches!(
+                child.state,
+                MeasurementState::Pending | MeasurementState::Unavailable
+            ) {
+                return TreemapPatchOutcome::Evict;
+            }
+            child.bytes = child.bytes.saturating_sub(bytes);
+            mutated = true;
+        }
+
+        if is_trash_parent {
+            let Some(trash_path) = trash_dir else {
+                return TreemapPatchOutcome::Evict;
+            };
+            let Some(bytes) = delta else {
+                return TreemapPatchOutcome::Evict;
+            };
+            let Some(trash_entry) = Arc::make_mut(&mut self.entries)
+                .iter_mut()
+                .find(|entry| entry.path == trash_path)
+            else {
+                return TreemapPatchOutcome::Evict;
+            };
+            match trash_entry.state {
+                MeasurementState::Pending => return TreemapPatchOutcome::Evict,
+                MeasurementState::Unavailable => {}
+                MeasurementState::Complete | MeasurementState::Partial => {
+                    trash_entry.bytes = trash_entry.bytes.saturating_add(bytes);
+                    mutated = true;
+                }
+            }
+        }
+
+        if mutated {
+            self.sort_for_display();
+            TreemapPatchOutcome::Updated
+        } else {
+            TreemapPatchOutcome::Unaffected
+        }
+    }
+}
+
+/// Result of attempting to patch one Treemap listing after a verified removal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreemapPatchOutcome {
+    Updated,
+    Unaffected,
+    Evict,
 }
 
 impl Deref for TreemapListing {
@@ -330,6 +446,78 @@ impl TreemapSessionCache {
         self.entries.clear();
         self.retained_nodes = 0;
         self.epoch += 1;
+    }
+
+    /// Patch retained listings across the cache for verified whole-entry removals.
+    ///
+    /// Increments the epoch first so any walk started prior to the operation cannot still land.
+    /// Directories that prove direct, ancestor, or `.Trash` updates remain retained and re-sorted;
+    /// any listing whose state cannot be proven cleanly is evicted instead.
+    pub fn apply_removed_entries(
+        &mut self,
+        removed: &[RemovedEntryRecord],
+        trash_dir: Option<&Path>,
+        canvas_deltas: &HashMap<PathBuf, Option<u64>>,
+    ) -> HashMap<PathBuf, Option<u64>> {
+        self.epoch += 1;
+
+        let mut resolved: HashMap<PathBuf, Option<u64>> = HashMap::with_capacity(removed.len());
+        for record in removed {
+            let delta = if let Some(parent_entry) = record
+                .path
+                .parent()
+                .and_then(|parent| self.entries.get(parent))
+            {
+                if parent_entry.listing.complete && !parent_entry.listing.walk_failed {
+                    parent_entry
+                        .listing
+                        .iter()
+                        .find(|entry| entry.path == record.path)
+                        .and_then(|entry| {
+                            (entry.state == MeasurementState::Complete).then_some(entry.bytes)
+                        })
+                } else {
+                    None
+                }
+            } else if let Some(canvas_delta) = canvas_deltas.get(&record.path) {
+                *canvas_delta
+            } else {
+                Some(record.bytes)
+            };
+            resolved.insert(record.path.clone(), delta);
+        }
+
+        let mut to_evict = Vec::new();
+        for (dir_path, cache_entry) in &mut self.entries {
+            let mut should_evict = false;
+            for record in removed {
+                let bytes = resolved.get(&record.path).copied().flatten();
+                if cache_entry
+                    .listing
+                    .apply_removed_entry(dir_path, record, bytes, trash_dir)
+                    == TreemapPatchOutcome::Evict
+                {
+                    should_evict = true;
+                    break;
+                }
+            }
+            if should_evict {
+                to_evict.push(dir_path.clone());
+            } else {
+                let new_nodes = cache_entry.listing.entries.len();
+                self.retained_nodes = self
+                    .retained_nodes
+                    .saturating_sub(cache_entry.nodes)
+                    .saturating_add(new_nodes);
+                cache_entry.nodes = new_nodes;
+            }
+        }
+
+        for dir_path in to_evict {
+            self.evict(&dir_path);
+        }
+
+        resolved
     }
 
     /// Number of retained directories.

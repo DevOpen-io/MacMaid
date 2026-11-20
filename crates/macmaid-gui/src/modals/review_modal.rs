@@ -1,16 +1,19 @@
+use crate::icons::{icon, icon_badge, Icon};
 use crate::theme::ThemeMode;
-use crate::views::widgets::{action_button, trailing_label};
+use crate::views::widgets::{action_button, badge_pill, trailing_label};
 use eframe::egui::{self, Color32, RichText, Stroke};
 use macmaid_core::i18n::{translate, Language};
 use macmaid_core::operations::StagedOperation;
-use macmaid_core::review::ReviewPlan;
+use macmaid_core::review::{ReviewPlan, DEFAULT_MAX_TOKEN_AGE_SECS};
 use macmaid_core::system::human_bytes;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct ReviewModalState {
     pub staged: Option<StagedOperation>,
     pub allow_extra_opt_in: bool,
     pub is_executing: bool,
+    pub staged_at: Option<Instant>,
 }
 
 pub enum ModalAction {
@@ -32,72 +35,148 @@ pub fn render_review_modal(
     let mut action = ModalAction::None;
     let t = |key| translate(key, language);
 
+    let (remaining_secs, expired) = match state.staged_at {
+        Some(ts) => {
+            let elapsed = ts.elapsed().as_secs();
+            let remaining = DEFAULT_MAX_TOKEN_AGE_SECS.saturating_sub(elapsed);
+            (remaining, remaining == 0)
+        }
+        None => (DEFAULT_MAX_TOKEN_AGE_SECS, false),
+    };
+    if state.staged_at.is_some() && !expired {
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
+    let modal_width = (ctx.screen_rect().width() - 48.0).clamp(420.0, 680.0);
     let modal = egui::Modal::new(egui::Id::new("macmaid_safety_review")).frame(
         egui::Frame::popup(&ctx.style())
             .fill(theme.card_bg())
             .stroke(theme.hairline())
-            .corner_radius(theme.corner_radius_md())
-            .inner_margin(18.0),
+            .corner_radius(theme.corner_radius_lg())
+            .inner_margin(20.0),
     );
 
     let response = modal.show(ctx, |ui| {
-        ui.set_width(660.0);
+        ui.set_width(modal_width);
         ui.visuals_mut().override_text_color = Some(theme.text_primary());
 
+        // Top Safety Review header with shield badge and live token countdown pill.
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(t("Safety Review"))
-                    .size(20.0)
-                    .strong()
-                    .color(theme.text_primary()),
-            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                trailing_label(
-                    ui,
-                    RichText::new(format!("{}s", macmaid_core::review::DEFAULT_MAX_TOKEN_AGE_SECS))
-                        .size(11.0)
-                        .color(theme.text_secondary()),
-                );
+                let (token_fill, token_fg, token_label) = if expired {
+                    (
+                        theme.danger().gamma_multiply(0.18),
+                        theme.danger(),
+                        t("Token expired — stage again").to_string(),
+                    )
+                } else {
+                    (
+                        theme.accent().gamma_multiply(0.16),
+                        theme.accent(),
+                        format!("{} · {}s", t("Token active"), remaining_secs),
+                    )
+                };
+                badge_pill(ui, token_fill, token_fg, &token_label);
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    icon_badge(
+                        ui,
+                        Icon::Shield,
+                        theme.accent().gamma_multiply(0.16),
+                        theme.accent(),
+                        34.0,
+                    );
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(t("Safety Review"))
+                                .size(19.0)
+                                .strong()
+                                .color(theme.text_primary()),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(localized_operation_title(plan, language))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(theme.accent()),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
             });
         });
-        ui.add_space(2.0);
-        ui.label(
-            RichText::new(localized_operation_title(plan, language))
-                .size(14.0)
-                .color(theme.accent()),
-        );
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(t("Review the exact targets before authorizing."))
-                .size(12.5)
-                .color(theme.text_secondary()),
-        );
 
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{}:", t("Total"))).strong());
-            ui.label(
-                RichText::new(human_bytes(plan.total_bytes))
-                    .color(theme.accent())
-                    .strong(),
-            );
-            ui.add_space(16.0);
-            ui.label(RichText::new(format!("{}:", t("items"))).strong());
-            ui.label(plan.items.len().to_string());
-        });
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(t("Estimated size is not a guarantee of reclaimed space."))
+        ui.add_space(6.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(t(
+                    "Re-read every target before authorizing. Single-use token validates exact targets at execution.",
+                ))
                 .size(11.5)
-                .color(theme.warning()),
+                .color(theme.text_secondary()),
+            )
+            .wrap(),
         );
 
         ui.add_space(10.0);
+        // 3-column CCleaner-style summary breakdown strip: Targets / Reclaim / Recovery Mode.
+        let recovery_mode = plan_recovery_label(plan, language);
+        let recovery_tint = if plan.scope == "memory"
+            || plan
+                .items
+                .iter()
+                .any(|item| item.action.contains("Permanent"))
+        {
+            theme.warning()
+        } else {
+            theme.success()
+        };
+        ui.columns(3, |cols| {
+            summary_tile(
+                &mut cols[0],
+                theme,
+                t("Targets"),
+                &format!("{} {}", plan.items.len(), t("items")),
+                theme.accent(),
+            );
+            summary_tile(
+                &mut cols[1],
+                theme,
+                t("Estimated Reclaim"),
+                &human_bytes(plan.total_bytes),
+                theme.teal(),
+            );
+            summary_tile(
+                &mut cols[2],
+                theme,
+                t("Recovery Mode"),
+                recovery_mode,
+                recovery_tint,
+            );
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            icon(ui, Icon::Info, theme.warning(), 13.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(t("Estimated size is not a guarantee of reclaimed space."))
+                        .size(11.0)
+                        .color(theme.warning()),
+                )
+                .wrap(),
+            );
+        });
+
+        ui.add_space(8.0);
         ui.separator();
         ui.add_space(6.0);
 
         egui::ScrollArea::vertical()
-            .max_height(260.0)
+            .id_salt("safety_review_items")
+            .max_height(240.0)
             .show(ui, |ui| {
                 for item in &plan.items {
                     let badge_color = match item.risk.as_str() {
@@ -106,49 +185,95 @@ pub fn render_review_modal(
                         _ => theme.danger(),
                     };
                     egui::Frame::NONE
-                        .fill(theme.bg())
-                        .stroke(Stroke::new(1.0_f32, badge_color.gamma_multiply(0.45)))
+                        .fill(theme.elevated_bg())
+                        .stroke(Stroke::new(1.0_f32, badge_color.gamma_multiply(0.35)))
                         .corner_radius(theme.corner_radius_sm())
                         .inner_margin(9.0)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(localized_risk(&item.risk, language))
-                                        .size(10.0)
-                                        .strong()
-                                        .color(badge_color),
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if item.estimated_bytes > 0 {
+                                            badge_pill(
+                                                ui,
+                                                theme.surface_subtle(),
+                                                theme.text_primary(),
+                                                &human_bytes(item.estimated_bytes),
+                                            );
+                                        }
+                                        badge_pill(
+                                            ui,
+                                            theme.surface_subtle(),
+                                            theme.text_secondary(),
+                                            localized_action(&item.action, language),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                badge_pill(
+                                                    ui,
+                                                    badge_color.gamma_multiply(0.18),
+                                                    badge_color,
+                                                    localized_risk(&item.risk, language),
+                                                );
+                                                ui.add_space(4.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(localized_item_label(
+                                                            &item.label,
+                                                            language,
+                                                        ))
+                                                        .strong()
+                                                        .size(12.5),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
                                 );
-                                ui.add_space(6.0);
-                                ui.vertical(|ui| {
+                            });
+
+                            ui.add_space(3.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&item.target)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(theme.text_secondary()),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&item.target);
+
+                            if let Some(app_name) = &item.requires_app_closed {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    icon(ui, Icon::AlertTriangle, theme.warning(), 12.0);
                                     ui.label(
-                                        RichText::new(localized_item_label(&item.label, language))
-                                            .strong()
-                                            .size(12.5),
-                                    );
-                                    ui.label(
-                                        RichText::new(&item.target)
-                                            .size(10.5)
-                                            .color(theme.text_secondary()),
-                                    );
-                                    ui.label(
-                                        RichText::new(localized_action(&item.action, language))
-                                            .size(10.5)
-                                            .color(theme.text_secondary()),
+                                        RichText::new(format!(
+                                            "{}: {}",
+                                            t("App closure required"),
+                                            app_name
+                                        ))
+                                        .size(10.5)
+                                        .color(theme.warning()),
                                     );
                                 });
-                            });
+                            }
                         });
-                    ui.add_space(4.0);
+                    ui.add_space(5.0);
                 }
             });
 
         if plan.requires_extra_opt_in {
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             egui::Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(255, 69, 58, 20))
+                .fill(Color32::from_rgba_unmultiplied(255, 69, 58, 22))
                 .stroke(Stroke::new(1.0_f32, theme.danger()))
                 .corner_radius(theme.corner_radius_sm())
-                .inner_margin(9.0)
+                .inner_margin(10.0)
                 .show(ui, |ui| {
                     ui.checkbox(
                         &mut state.allow_extra_opt_in,
@@ -160,9 +285,25 @@ pub fn render_review_modal(
                 });
         }
 
-        ui.add_space(14.0);
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            icon(ui, Icon::Lock, theme.text_secondary(), 12.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(t(
+                        "Pressing Enter will not authorize deletion. Click Authorize & Execute explicitly.",
+                    ))
+                    .size(10.5)
+                    .color(theme.text_secondary()),
+                )
+                .wrap(),
+            );
+        });
+
+        ui.add_space(8.0);
         ui.separator();
         ui.add_space(8.0);
+        let enter_pressed = ctx.input(|input| input.key_pressed(egui::Key::Enter));
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(!state.is_executing, egui::Button::new(t("Cancel")))
@@ -177,14 +318,19 @@ pub fn render_review_modal(
                     trailing_label(ui, RichText::new(t("Loading...")));
                     return;
                 }
-                let can_confirm = !plan.requires_extra_opt_in || state.allow_extra_opt_in;
+                let can_confirm =
+                    !expired && (!plan.requires_extra_opt_in || state.allow_extra_opt_in);
                 let confirm = action_button(
                     theme,
                     t("Authorize & Execute"),
                     can_confirm,
                     theme.danger(),
                 );
-                if ui.add_enabled(can_confirm, confirm).clicked() {
+                let confirm_resp = ui.add_enabled(can_confirm, confirm);
+                if confirm_resp.has_focus() {
+                    confirm_resp.surrender_focus();
+                }
+                if confirm_resp.clicked() && !enter_pressed {
                     action = ModalAction::Confirm {
                         allow_extra: state.allow_extra_opt_in,
                     };
@@ -193,11 +339,53 @@ pub fn render_review_modal(
         });
     });
 
-    if response.should_close() {
+    if response.should_close() && !state.is_executing {
         ModalAction::Cancel
     } else {
         action
     }
+}
+
+fn summary_tile(
+    ui: &mut egui::Ui,
+    theme: &ThemeMode,
+    title: &str,
+    value: &str,
+    value_color: Color32,
+) {
+    egui::Frame::NONE
+        .fill(theme.elevated_bg())
+        .corner_radius(theme.corner_radius_sm())
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(title)
+                        .size(10.0)
+                        .color(theme.text_secondary()),
+                )
+                .truncate(),
+            );
+            ui.add(
+                egui::Label::new(RichText::new(value).size(13.0).strong().color(value_color))
+                    .truncate(),
+            );
+        });
+}
+
+fn plan_recovery_label(plan: &ReviewPlan, language: Language) -> &'static str {
+    if plan.scope == "memory" {
+        return translate("Process Signal", language);
+    }
+    if plan
+        .items
+        .iter()
+        .any(|item| item.action == "Move to Trash (recoverable)")
+    {
+        return translate("Reversible via Trash", language);
+    }
+    translate("Permanent Action", language)
 }
 
 pub fn localized_operation_title(plan: &ReviewPlan, language: Language) -> String {

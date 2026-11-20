@@ -161,15 +161,21 @@ fn is_executable(path: &Path) -> bool {
 }
 
 pub fn process_running(needle: &str) -> bool {
-    let pgrep = which("pgrep").unwrap_or_else(|| PathBuf::from("/usr/bin/pgrep"));
-    let pgrep_str = pgrep.to_string_lossy();
-    let res = run_command(
-        &pgrep_str,
-        &["-f", "--", needle],
-        Duration::from_secs(5),
-        None,
-    );
-    res.status == 0
+    let trimmed = needle.trim_end_matches(".app");
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bundle_marker = format!("/{trimmed}.app/Contents/");
+    let mut system = sysinfo::System::new();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    system.processes().values().any(|proc_| {
+        let name = proc_.name().to_string_lossy();
+        let exe = proc_
+            .exe()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        name.eq_ignore_ascii_case(trimmed) || exe.contains(&bundle_marker)
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

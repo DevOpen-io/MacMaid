@@ -77,30 +77,34 @@ impl PathSafety {
         .map(PathBuf::from)
         .collect();
 
-        let home = dirs_home().unwrap_or_else(|| PathBuf::from("/Users/unknown"));
-        let mut allowed_roots = vec![
-            home.join("Library/Caches"),
-            home.join("Library/Logs"),
-            home.join("Library/DiagnosticReports"),
-            home.join("Library/Saved Application State"),
-            home.join("Library/Developer/Xcode/DerivedData"),
-            home.join("Library/Developer/Xcode/iOS DeviceSupport"),
-            home.join("Library/Developer/CoreSimulator/Caches"),
-            home.join("Library/Caches/pip"),
-            home.join("Library/Caches/pypoetry"),
-            home.join(".cache/pip"),
-            home.join(".cache/pypoetry"),
-            home.join(".npm"),
-            home.join(".gradle/caches"),
-            home.join(".m2/repository"),
-            home.join(".cargo/registry/cache"),
-            home.join(".cargo/git/db"),
-            home.join(".bun/install/cache"),
-            home.join("Library/pnpm/store"),
-            home.join(".pub-cache"),
-            home.join(".Trash"),
-        ];
-        allowed_roots.extend(extra_allowed_roots);
+        let allowed_roots = if let Some(home) = dirs_home() {
+            let mut roots = vec![
+                home.join("Library/Caches"),
+                home.join("Library/Logs"),
+                home.join("Library/DiagnosticReports"),
+                home.join("Library/Saved Application State"),
+                home.join("Library/Developer/Xcode/DerivedData"),
+                home.join("Library/Developer/Xcode/iOS DeviceSupport"),
+                home.join("Library/Developer/CoreSimulator/Caches"),
+                home.join("Library/Caches/pip"),
+                home.join("Library/Caches/pypoetry"),
+                home.join(".cache/pip"),
+                home.join(".cache/pypoetry"),
+                home.join(".npm"),
+                home.join(".gradle/caches"),
+                home.join(".m2/repository"),
+                home.join(".cargo/registry/cache"),
+                home.join(".cargo/git/db"),
+                home.join(".bun/install/cache"),
+                home.join("Library/pnpm/store"),
+                home.join(".pub-cache"),
+                home.join(".Trash"),
+            ];
+            roots.extend(extra_allowed_roots);
+            roots
+        } else {
+            extra_allowed_roots
+        };
 
         Self {
             hard_blocked,
@@ -222,6 +226,10 @@ impl PathSafety {
             return Err(PathSafetyError::OutsideTrashRoots(path));
         }
 
+        if has_protected_bundle_component(&home, &path) {
+            return Err(PathSafetyError::ProtectedBundle(path));
+        }
+
         Self::reject_symlink_ancestors(&path)?;
         let _ = Self::require_user_owned_entry(&path)?;
         Ok(path)
@@ -234,6 +242,9 @@ impl PathSafety {
         let downloads = home.join("Downloads");
         if !path.starts_with(&downloads) || path == downloads {
             return Err(PathSafetyError::OutsideTrashRoots(path));
+        }
+        if has_protected_bundle_component(&home, &path) {
+            return Err(PathSafetyError::ProtectedBundle(path));
         }
         Self::reject_symlink_ancestors(&path)?;
         let meta = Self::require_user_owned_entry(&path)?;
@@ -342,6 +353,20 @@ impl PathSafety {
             home.join(".ssh"),
             home.join(".gnupg"),
             home.join(".aws"),
+            home.join(".kube"),
+            home.join(".docker"),
+            home.join(".azure"),
+            home.join(".gcloud"),
+            home.join(".terraform.d"),
+            home.join(".password-store"),
+            home.join(".local/share/keyrings"),
+            home.join(".1password"),
+            home.join(".bitwarden"),
+            home.join(".netrc"),
+            home.join(".npmrc"),
+            home.join(".pypirc"),
+            home.join(".git-credentials"),
+            home.join(".vault-token"),
             home.join(".config"),
             home.join("Library/Logs/MacMaid"),
             home.join(".Trash"),
@@ -353,19 +378,17 @@ impl PathSafety {
             return Err(PathSafetyError::ProtectedPath(path));
         }
 
-        if let Ok(rel) = path.strip_prefix(&home) {
-            for component in rel.components() {
-                let name = component.as_os_str().to_string_lossy().to_lowercase();
-                if name.ends_with(".app") || name.ends_with(".photoslibrary") {
-                    return Err(PathSafetyError::ProtectedBundle(path));
-                }
-            }
+        if has_protected_bundle_component(&home, &path) {
+            return Err(PathSafetyError::ProtectedBundle(path));
         }
 
         Self::reject_symlink_ancestors(&path)?;
 
         let meta = std::fs::symlink_metadata(&path)
             .map_err(|_| PathSafetyError::TargetUnavailable(path.clone()))?;
+        if meta.file_type().is_symlink() {
+            return Err(PathSafetyError::SymlinkedAncestor(path));
+        }
         let uid = unsafe { libc::getuid() };
         if meta.uid() != uid {
             return Err(PathSafetyError::NotOwnedByCurrentUser(path));
@@ -425,8 +448,9 @@ impl PathSafety {
                     let valid_profile = profile == "Default"
                         || profile == "Guest Profile"
                         || profile == "System Profile"
-                        || (profile.starts_with("Profile ")
-                            && profile[8..].chars().all(|c| c.is_ascii_digit()));
+                        || profile.strip_prefix("Profile ").is_some_and(|number| {
+                            !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
+                        });
                     if valid_profile && leaves.contains(&leaf.as_str()) {
                         return true;
                     }
@@ -473,6 +497,24 @@ impl PathSafety {
 
 pub fn dirs_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
+}
+
+fn has_protected_bundle_component(home: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(home) else {
+        return false;
+    };
+    rel.components().any(|component| {
+        let name = component.as_os_str().to_string_lossy().to_lowercase();
+        name.ends_with(".app")
+            || name.ends_with(".photoslibrary")
+            || name.ends_with(".photolibrary")
+            || name.ends_with(".musiclibrary")
+            || name.ends_with(".tvlibrary")
+            || name.ends_with(".bundle")
+            || name.ends_with(".framework")
+            || name.ends_with(".keychain")
+            || name.ends_with(".keychain-db")
+    })
 }
 
 /// Refuse a Trash target whose native path cannot be written back losslessly.

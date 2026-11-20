@@ -78,6 +78,14 @@ impl StagedOperation {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedEntryRecord {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub moved_to_trash: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperationReport {
@@ -90,6 +98,8 @@ pub struct OperationReport {
     pub failed: usize,
     pub skipped: usize,
     pub details: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_entries: Vec<RemovedEntryRecord>,
 }
 
 impl OperationReport {
@@ -296,18 +306,24 @@ impl OperationService {
         let mut items = Vec::with_capacity(verified_paths.len());
         for path in verified_paths {
             let bytes = size_of(&path, None);
-            items.push(CleanupItem::new(
+            let mut item = CleanupItem::new(
                 CleanupCategory::BrowserCaches,
                 path.file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
                     .to_string(),
-                Some(path),
+                Some(path.clone()),
                 bytes,
                 RiskLevel::Safe,
                 "Disposable browser cache; site data is excluded",
                 CleanupAction::remove_children(),
-            ));
+            );
+            if let Some(browser_app) =
+                BrowserStorageInspector::browser_process_for_cache_path(&path)
+            {
+                item = item.with_app_closed(browser_app);
+            }
+            items.push(item);
         }
         let mut plan = cleanup_plan("Browser Cache Cleanup", &items);
         plan.scope = "browser".into();
@@ -371,6 +387,11 @@ impl OperationService {
                                 report.processed_bytes =
                                     report.processed_bytes.saturating_add(bytes);
                                 report.trashed_bytes = report.trashed_bytes.saturating_add(bytes);
+                                report.removed_entries.push(RemovedEntryRecord {
+                                    path: PathBuf::from(&artifact.path),
+                                    bytes,
+                                    moved_to_trash: true,
+                                });
                             }
                             Err(error) => {
                                 report.failed += 1;
@@ -453,6 +474,11 @@ impl OperationService {
                                 report.processed_bytes =
                                     report.processed_bytes.saturating_add(bytes);
                                 report.trashed_bytes = report.trashed_bytes.saturating_add(bytes);
+                                report.removed_entries.push(RemovedEntryRecord {
+                                    path,
+                                    bytes,
+                                    moved_to_trash: true,
+                                });
                             }
                             Err(error) => {
                                 report.failed += 1;
@@ -585,5 +611,6 @@ fn report_from_clean_result(title: String, result: OperationResult) -> Operation
         failed: result.failed,
         skipped: result.skipped,
         details: result.details,
+        removed_entries: Vec::new(),
     }
 }

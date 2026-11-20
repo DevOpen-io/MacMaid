@@ -4,11 +4,12 @@ use crate::app_icons::{
 use crate::icons::{icon, Icon};
 use crate::scan_progress::ActiveScan;
 use crate::theme::ThemeMode;
-use crate::views::widgets::{action_button, page_header, scan_progress_indicator, trailing_label};
-use eframe::egui::{self, Color32, RichText};
-use macmaid_core::apps::{
-    AppComponent, ApplicationManager, InstalledApplication, AUTOMATED_UNINSTALL_AVAILABLE,
+use crate::views::sidebar::NavTab;
+use crate::views::widgets::{
+    action_button, badge_pill, page_header_with_icon, scan_progress_indicator, trailing_label,
 };
+use eframe::egui::{self, Color32, RichText};
+use macmaid_core::apps::{AppComponent, InstalledApplication, AUTOMATED_UNINSTALL_AVAILABLE};
 use macmaid_core::i18n::{translate, Language};
 use macmaid_core::system::human_bytes;
 use std::collections::HashSet;
@@ -25,6 +26,7 @@ const ROW_HEIGHT: f32 = 46.0;
 #[derive(Default)]
 pub struct AppUninstallerViewState {
     pub is_loading: bool,
+    pub is_loading_components: bool,
     pub apps: Vec<InstalledApplication>,
     pub selected_app_index: Option<usize>,
     pub app_components: Vec<AppComponent>,
@@ -89,6 +91,7 @@ impl AppUninstallerViewState {
 pub enum AppUninstallerAction {
     None,
     RefreshApps,
+    SelectApp(usize),
     StageUninstall {
         app: InstalledApplication,
         components: Vec<AppComponent>,
@@ -120,10 +123,12 @@ pub fn render_app_uninstaller_view(
 ) -> AppUninstallerAction {
     let mut action = AppUninstallerAction::None;
     let t = |key| translate(key, language);
+    let accent = NavTab::AppUninstaller.accent_color(theme);
 
-    if page_header(
+    if page_header_with_icon(
         ui,
         theme,
+        NavTab::AppUninstaller,
         t("App Uninstaller"),
         t("Remove an application together with the exact related files it owns."),
         t("Refresh Applications"),
@@ -145,7 +150,7 @@ pub fn render_app_uninstaller_view(
                     t("Applications"),
                     human_bytes(total)
                 ))
-                .color(theme.accent())
+                .color(accent)
                 .strong(),
             );
             ui.add_space(10.0);
@@ -192,13 +197,13 @@ pub fn render_app_uninstaller_view(
                     {
                         continue;
                     }
-                    app_row(ui, theme, state, index, &app, row_width);
+                    app_row(ui, theme, state, index, &app, row_width, &mut action);
                 }
             }
         });
 
     let mut detail_ui = column_ui(ui, theme, detail_rect);
-    render_detail(&mut detail_ui, theme, state, language, &mut action);
+    render_detail(&mut detail_ui, theme, state, language, accent, &mut action);
 
     action
 }
@@ -230,6 +235,7 @@ fn render_detail(
     theme: &ThemeMode,
     state: &mut AppUninstallerViewState,
     language: Language,
+    accent: Color32,
     action: &mut AppUninstallerAction,
 ) {
     let t = |key| translate(key, language);
@@ -239,36 +245,41 @@ fn render_detail(
         .cloned()
     else {
         ui.add_space(48.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(t(
-                    "Select an application to inspect its bundle and related files.",
-                ))
-                .color(theme.text_secondary()),
-            )
-            .wrap(),
-        );
+        ui.horizontal(|ui| {
+            crate::icons::icon_badge(
+                ui,
+                Icon::Uninstall,
+                accent.gamma_multiply(0.16),
+                accent,
+                32.0,
+            );
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(t(
+                        "Select an application to inspect its bundle and related files.",
+                    ))
+                    .color(theme.text_secondary()),
+                )
+                .wrap(),
+            );
+        });
         return;
     };
 
     let running = app.is_running;
-    // The core refuses automated uninstall while it cannot prove bundle ownership, so the action is
-    // disabled here instead of staging an operation that can only fail. Neither a Homebrew cask
-    // name match nor a missing `brew` binary proves that a bundle is unmanaged.
     let uninstall_available = AUTOMATED_UNINSTALL_AVAILABLE && !running;
     ui.horizontal(|ui| {
-        app_icon(
-            ui,
-            &mut state.icons,
-            &app.path,
-            DETAIL_ICON_SIZE,
-            theme.accent(),
-        );
+        app_icon(ui, &mut state.icons, &app.path, DETAIL_ICON_SIZE, accent);
         ui.vertical(|ui| {
-            ui.add(egui::Label::new(RichText::new(&app.name).size(18.0).strong()).truncate());
+            ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new(&app.name).size(18.0).strong()).truncate());
+                ui.add_space(6.0);
+                badge_pill(ui, theme.elevated_bg(), accent, &human_bytes(app.bytes));
+            });
             ui.add(
                 egui::Label::new(
-                    RichText::new(&app.bundle_id)
+                    RichText::new(format!("{} · v{}", app.bundle_id, app.version))
                         .size(10.5)
                         .color(theme.text_secondary()),
                 )
@@ -286,6 +297,24 @@ fn render_detail(
     });
     ui.add_space(10.0);
     ui.horizontal(|ui| {
+        badge_pill(
+            ui,
+            if AUTOMATED_UNINSTALL_AVAILABLE {
+                theme.success().gamma_multiply(0.16)
+            } else {
+                theme.elevated_bg()
+            },
+            if AUTOMATED_UNINSTALL_AVAILABLE {
+                theme.success()
+            } else {
+                theme.text_secondary()
+            },
+            if AUTOMATED_UNINSTALL_AVAILABLE {
+                t("Manager-backed")
+            } else {
+                t("Manual removal")
+            },
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let button = action_button(
                 theme,
@@ -320,18 +349,26 @@ fn render_detail(
         );
     }
     if !AUTOMATED_UNINSTALL_AVAILABLE {
-        ui.add(
-            egui::Label::new(
-                RichText::new(t(
-                    "Automated uninstall is unavailable because MacMaid cannot prove which package manager owns this application. Remove it with the tool that installed it.",
-                ))
-                .color(theme.text_secondary())
-                .size(11.0),
-            )
-            .wrap(),
-        );
+        egui::Frame::NONE
+            .fill(theme.elevated_bg())
+            .corner_radius(theme.corner_radius_sm())
+            .inner_margin(egui::Margin::symmetric(9, 7))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(t(
+                            "Automated uninstall is unavailable because MacMaid cannot prove which package manager owns this application. Remove it with the tool that installed it.",
+                        ))
+                        .color(theme.text_secondary())
+                        .size(11.0),
+                    )
+                    .wrap(),
+                );
+            });
     }
     if app.brew_cask.is_some() {
+        ui.add_space(4.0);
         ui.label(
             RichText::new(t("Homebrew cask name match, not ownership proof"))
                 .color(theme.text_secondary())
@@ -342,16 +379,19 @@ fn render_detail(
     ui.add_space(10.0);
     ui.separator();
     ui.add_space(6.0);
-    ui.label(
-        RichText::new(t("Components & Leftovers"))
-            .strong()
-            .size(13.0),
-    );
-    ui.label(
-        RichText::new(t("User data"))
-            .size(10.0)
-            .color(theme.warning()),
-    );
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(t("Components & Leftovers"))
+                .strong()
+                .size(13.0),
+        );
+        badge_pill(
+            ui,
+            theme.warning().gamma_multiply(0.16),
+            theme.warning(),
+            t("User data"),
+        );
+    });
     ui.add_space(4.0);
 
     let components_height = ui.available_height().max(48.0);
@@ -362,6 +402,17 @@ fn render_detail(
         .max_height(components_height)
         .show(ui, |ui| {
             ui.set_width(component_width);
+            if state.is_loading_components {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(t("Loading application components…"))
+                            .size(11.5)
+                            .color(theme.text_secondary()),
+                    );
+                });
+                return;
+            }
             if state.app_components.is_empty() {
                 ui.label(
                     RichText::new(t("No related components were found."))
@@ -372,43 +423,51 @@ fn render_detail(
             for component in &state.app_components {
                 let mut checked = state.selected_component_paths.contains(&component.path);
                 let is_user_data = component.risk.contains("userData");
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut checked, "").changed() {
-                        if checked {
-                            state
-                                .selected_component_paths
-                                .insert(component.path.clone());
-                        } else {
-                            state.selected_component_paths.remove(&component.path);
-                        }
-                    }
-                    ui.vertical(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "{} · {} · {}",
-                                    component_title(&component.label, language),
-                                    human_bytes(component.bytes),
-                                    if is_user_data {
-                                        t("User data")
-                                    } else {
-                                        t("Safe cache")
-                                    }
-                                ))
-                                .size(11.5),
-                            )
-                            .truncate(),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&component.path)
-                                    .size(10.0)
-                                    .color(theme.text_secondary()),
-                            )
-                            .truncate(),
-                        );
+                egui::Frame::NONE
+                    .fill(theme.elevated_bg())
+                    .corner_radius(theme.corner_radius_sm())
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut checked, "").changed() {
+                                if checked {
+                                    state
+                                        .selected_component_paths
+                                        .insert(component.path.clone());
+                                } else {
+                                    state.selected_component_paths.remove(&component.path);
+                                }
+                            }
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{} · {} · {}",
+                                            component_title(&component.label, language),
+                                            human_bytes(component.bytes),
+                                            if is_user_data {
+                                                t("User data")
+                                            } else {
+                                                t("Safe cache")
+                                            }
+                                        ))
+                                        .size(11.5),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&component.path)
+                                            .size(10.0)
+                                            .color(theme.text_secondary()),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&component.path);
+                            });
+                        });
                     });
-                });
                 ui.add_space(4.0);
             }
         });
@@ -425,12 +484,14 @@ fn app_row(
     index: usize,
     app: &InstalledApplication,
     row_width: f32,
+    action: &mut AppUninstallerAction,
 ) {
     let selected = state.selected_app_index == Some(index);
+    let accent = NavTab::AppUninstaller.accent_color(theme);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(row_width, ROW_HEIGHT), egui::Sense::click());
     let fill = if selected {
-        theme.accent().gamma_multiply(0.19)
+        accent.gamma_multiply(0.19)
     } else if response.hovered() {
         theme.hover_fill()
     } else {
@@ -451,7 +512,7 @@ fn app_row(
             &app.path,
             LIST_ICON_SIZE,
             if selected {
-                theme.accent()
+                accent
             } else {
                 theme.text_secondary()
             },
@@ -464,7 +525,8 @@ fn app_row(
                         .size(12.5)
                         .color(theme.text_primary()),
                 )
-                .truncate(),
+                .truncate()
+                .selectable(false),
             );
             ui.add(
                 egui::Label::new(
@@ -472,19 +534,17 @@ fn app_row(
                         .size(10.5)
                         .color(theme.text_secondary()),
                 )
-                .truncate(),
+                .truncate()
+                .selectable(false),
             );
         });
     });
 
     if response.clicked() {
         state.selected_app_index = Some(index);
-        state.app_components = ApplicationManager::scan_app_components(&app.bundle_id);
-        state.selected_component_paths = state
-            .app_components
-            .iter()
-            .filter(|component| !component.risk.contains("userData"))
-            .map(|component| component.path.clone())
-            .collect();
+        state.app_components.clear();
+        state.selected_component_paths.clear();
+        state.is_loading_components = true;
+        *action = AppUninstallerAction::SelectApp(index);
     }
 }

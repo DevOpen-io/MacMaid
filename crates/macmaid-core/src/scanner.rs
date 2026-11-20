@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -56,6 +57,7 @@ impl Scanner {
         };
 
         let max_risk = profile.maximum_risk();
+        let uid = unsafe { libc::getuid() };
 
         // 1. User Caches
         progress(10, "Scanning User Caches", "~/Library/Caches");
@@ -73,12 +75,26 @@ impl Scanner {
                             };
                         }
                         let path = entry.path();
+                        let Ok(meta) = fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink() || meta.uid() != uid {
+                            continue;
+                        }
                         let name = entry.file_name().to_string_lossy().to_string();
 
                         // Skip internal Apple caches that should not be deleted blindly.
                         if name.starts_with("com.apple.")
-                            || name == "CloudKit"
-                            || name == "GeoServices"
+                            || matches!(
+                                name.as_str(),
+                                "CloudKit"
+                                    | "GeoServices"
+                                    | "PassKit"
+                                    | "FamilyCircle"
+                                    | "AddressBook"
+                                    | "Calendar"
+                                    | "Contacts"
+                            )
                         {
                             continue;
                         }
@@ -115,7 +131,21 @@ impl Scanner {
             match fs::read_dir(&logs_dir) {
                 Ok(entries) => {
                     for entry in entries.flatten() {
+                        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                            return ScanResult {
+                                items,
+                                notes,
+                                status: "cancelled".into(),
+                                issues,
+                            };
+                        }
                         let path = entry.path();
+                        let Ok(meta) = fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink() || meta.uid() != uid {
+                            continue;
+                        }
                         if self.config.is_protected(&path).unwrap_or(true)
                             || self.safety.validate_deletion_path(&path).is_err()
                         {
@@ -167,7 +197,21 @@ impl Scanner {
         if saved_state.exists() {
             if let Ok(entries) = fs::read_dir(&saved_state) {
                 for entry in entries.flatten() {
+                    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                        return ScanResult {
+                            items,
+                            notes,
+                            status: "cancelled".into(),
+                            issues,
+                        };
+                    }
                     let path = entry.path();
+                    let Ok(meta) = fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() || meta.uid() != uid {
+                        continue;
+                    }
                     if self.config.is_protected(&path).unwrap_or(true) {
                         continue;
                     }
@@ -250,7 +294,28 @@ impl Scanner {
             if tmp.exists() {
                 if let Ok(entries) = fs::read_dir(&tmp) {
                     for entry in entries.flatten() {
+                        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                            return ScanResult {
+                                items,
+                                notes,
+                                status: "cancelled".into(),
+                                issues,
+                            };
+                        }
                         let path = entry.path();
+                        let Ok(meta) = fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink()
+                            || (!meta.is_file() && !meta.is_dir())
+                            || meta.uid() != uid
+                        {
+                            continue;
+                        }
+                        let file_name = entry.file_name().to_string_lossy().to_string();
+                        if file_name.starts_with("com.apple.") {
+                            continue;
+                        }
                         if self.config.is_protected(&path).unwrap_or(true) {
                             continue;
                         }
@@ -259,7 +324,7 @@ impl Scanner {
                             if bytes > 1024 * 1024 {
                                 items.push(CleanupItem::new(
                                     CleanupCategory::Temporary,
-                                    entry.file_name().to_string_lossy().to_string(),
+                                    file_name,
                                     Some(path),
                                     bytes,
                                     RiskLevel::Moderate,
@@ -318,7 +383,7 @@ impl Scanner {
                 }
                 let bytes = cache_entry.bytes;
                 if bytes >= MIN_CACHE_BYTES {
-                    items.push(CleanupItem::new(
+                    let mut item = CleanupItem::new(
                         CleanupCategory::BrowserCaches,
                         format!(
                             "{} · {} · {}",
@@ -326,12 +391,18 @@ impl Scanner {
                             report.profile,
                             path.file_name().unwrap_or_default().to_string_lossy()
                         ),
-                        Some(path),
+                        Some(path.clone()),
                         bytes,
                         RiskLevel::Safe,
                         "Disposable browser cache; cookies, sessions and site data are excluded",
                         CleanupAction::remove_children(),
-                    ));
+                    );
+                    if let Some(browser_app) =
+                        BrowserStorageInspector::browser_process_for_cache_path(&path)
+                    {
+                        item = item.with_app_closed(browser_app);
+                    }
+                    items.push(item);
                 }
             }
         }

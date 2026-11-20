@@ -1,8 +1,10 @@
-use crate::icons::{icon, Icon};
+use crate::icons::{icon, icon_badge, Icon};
 use crate::scan_progress::ActiveScan;
 use crate::theme::ThemeMode;
+use crate::views::sidebar::NavTab;
 use crate::views::widgets::{
-    action_button, card_frame, empty_state, page_header, scan_progress_indicator,
+    action_button, badge_pill, card_frame, page_header_with_icon, rich_empty_state,
+    safety_assurance_strip, scan_progress_indicator, segmented_bar,
 };
 use eframe::egui::{self, RichText};
 use macmaid_core::browser_storage::BrowserProfileReport;
@@ -33,10 +35,12 @@ pub fn render_browser_privacy_view(
 ) -> BrowserPrivacyAction {
     let mut action = BrowserPrivacyAction::None;
     let t = |key| translate(key, language);
+    let accent = NavTab::BrowserPrivacy.accent_color(theme);
 
-    if page_header(
+    if page_header_with_icon(
         ui,
         theme,
+        NavTab::BrowserPrivacy,
         t("Browser Privacy"),
         t("Cookies, sessions, history and site data are never selected."),
         t("Inspect Browsers"),
@@ -45,17 +49,34 @@ pub fn render_browser_privacy_view(
         action = BrowserPrivacyAction::Refresh;
     }
     scan_progress_indicator(ui, theme, progress, language);
+    ui.add_space(8.0);
+    safety_assurance_strip(
+        ui,
+        theme,
+        &[
+            (Icon::Lock, theme.success(), t("Cookies Preserved")),
+            (
+                Icon::Shield,
+                theme.success(),
+                t("Passwords & Bookmarks Untouched"),
+            ),
+            (Icon::Clean, accent, t("Caches Only")),
+        ],
+    );
     ui.add_space(10.0);
 
     if state.reports.is_empty() {
-        empty_state(
+        rich_empty_state(
             ui,
             theme,
+            Icon::Browser,
+            accent,
             if state.is_scanning {
                 t("Scanning browser storage...")
             } else {
                 t("No storage data yet.")
             },
+            t("Cookies, sessions, history and site data are never selected."),
             state.is_scanning && progress.is_none(),
         );
         return action;
@@ -70,7 +91,7 @@ pub fn render_browser_privacy_view(
         .sum();
 
     card_frame(theme, 12).show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!(
                     "{} {} · {} {} · {}",
@@ -78,10 +99,10 @@ pub fn render_browser_privacy_view(
                     t("selected"),
                     state.selected_cache_paths.len(),
                     t("items"),
-                    t("Disposable cache")
+                    t("Disposable caches")
                 ))
                 .strong()
-                .color(theme.accent()),
+                .color(accent),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let can_clean = !state.selected_cache_paths.is_empty();
@@ -115,29 +136,99 @@ pub fn render_browser_privacy_view(
     ui.add_space(10.0);
     egui::ScrollArea::vertical().show(ui, |ui| {
         for report in &state.reports {
-            card_frame(theme, 11).show(ui, |ui| {
+            card_frame(theme, 12).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    icon(ui, Icon::Browser, theme.accent(), 18.0);
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(format!("{} · {}", report.browser, report.profile))
-                                .strong()
-                                .size(13.0),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "{}: {}   ·   {}: {}",
-                                t("Disposable cache"),
-                                human_bytes(report.cache_bytes),
-                                t("Protected site data"),
-                                human_bytes(report.persistent_bytes)
-                            ))
-                            .size(11.0)
-                            .color(theme.text_secondary()),
-                        );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (run_bg, run_fg, run_text) = if report.is_running {
+                            (
+                                theme.warning().gamma_multiply(0.18),
+                                theme.warning(),
+                                t("Browser running"),
+                            )
+                        } else {
+                            (
+                                theme.success().gamma_multiply(0.16),
+                                theme.success(),
+                                t("Browser closed"),
+                            )
+                        };
+                        badge_pill(ui, run_bg, run_fg, run_text);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            icon_badge(
+                                ui,
+                                Icon::Browser,
+                                accent.gamma_multiply(0.16),
+                                accent,
+                                30.0,
+                            );
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{} · {}",
+                                            report.browser, report.profile
+                                        ))
+                                        .strong()
+                                        .size(13.5),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{}: {} · {}: {}",
+                                            t("Disposable caches"),
+                                            human_bytes(report.cache_bytes),
+                                            t("Protected site data"),
+                                            human_bytes(report.persistent_bytes)
+                                        ))
+                                        .size(11.0)
+                                        .color(theme.text_secondary()),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
                     });
                 });
+
+                let combined = (report.cache_bytes + report.persistent_bytes).max(1) as f32;
+                let cache_frac = report.cache_bytes as f32 / combined;
+                let persist_frac = report.persistent_bytes as f32 / combined;
+                let cache_tip = format!(
+                    "{}: {}",
+                    t("Disposable caches"),
+                    human_bytes(report.cache_bytes)
+                );
+                let persist_tip = format!(
+                    "{}: {}",
+                    t("Protected site data"),
+                    human_bytes(report.persistent_bytes)
+                );
                 ui.add_space(6.0);
+                segmented_bar(
+                    ui,
+                    theme,
+                    &[
+                        (cache_frac, accent, &cache_tip),
+                        (persist_frac, theme.success(), &persist_tip),
+                    ],
+                    7.0,
+                );
+                ui.add_space(8.0);
+
+                if report.is_running {
+                    ui.horizontal(|ui| {
+                        icon(ui, Icon::AlertTriangle, theme.warning(), 13.0);
+                        ui.label(
+                            RichText::new(t("Close browser before cleaning"))
+                                .size(11.0)
+                                .color(theme.warning()),
+                        );
+                    });
+                    ui.add_space(4.0);
+                }
 
                 for entry in &report.cache_paths {
                     let mut checked = state.selected_cache_paths.contains(&entry.path);
@@ -145,41 +236,83 @@ pub fn render_browser_privacy_view(
                         .file_name()
                         .map(|name| name.to_string_lossy().to_string())
                         .unwrap_or_else(|| entry.path.clone());
-                    if ui
-                        .checkbox(
-                            &mut checked,
-                            RichText::new(format!(
-                                "{} · {} · {}",
-                                name,
-                                human_bytes(entry.bytes),
-                                t("Disposable cache")
-                            ))
-                            .size(11.5),
-                        )
-                        .changed()
-                    {
-                        if checked {
-                            state.selected_cache_paths.insert(entry.path.clone());
-                        } else {
-                            state.selected_cache_paths.remove(&entry.path);
-                        }
-                    }
+                    egui::Frame::NONE
+                        .fill(theme.elevated_bg())
+                        .corner_radius(theme.corner_radius_sm())
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut checked, "").changed() {
+                                    if checked {
+                                        state.selected_cache_paths.insert(entry.path.clone());
+                                    } else {
+                                        state.selected_cache_paths.remove(&entry.path);
+                                    }
+                                }
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                badge_pill(
+                                                    ui,
+                                                    theme.surface_subtle(),
+                                                    accent,
+                                                    &human_bytes(entry.bytes),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&name)
+                                                                    .strong()
+                                                                    .size(12.0),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&entry.path)
+                                                .size(10.0)
+                                                .color(theme.text_secondary()),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&entry.path);
+                                });
+                            });
+                        });
+                    ui.add_space(4.0);
                 }
 
                 if !report.persistent_paths.is_empty() {
                     ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{} · {}",
-                            t("Protected site data"),
-                            t("Cookies, sessions, history and site data are never selected.")
-                        ))
-                        .size(10.5)
-                        .color(theme.text_secondary()),
-                    );
+                    ui.horizontal(|ui| {
+                        icon(ui, Icon::Lock, theme.success(), 12.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{} · {}",
+                                    t("Protected personal data (excluded)"),
+                                    t("Cookies, sessions, history and site data are never selected.")
+                                ))
+                                .size(10.5)
+                                .color(theme.text_secondary()),
+                            )
+                            .wrap(),
+                        );
+                    });
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
         }
     });
 

@@ -30,7 +30,9 @@ use crate::views::project_purge::{
     render_project_purge_view, ProjectPurgeAction, ProjectPurgeViewState,
 };
 use crate::views::settings::{render_settings_view, SettingsAction, SettingsViewState};
-use crate::views::sidebar::{render_sidebar, NavTab, SIDEBAR_WIDTH};
+use crate::views::sidebar::{
+    render_sidebar_with_status, NavTab, SidebarDiskSummary, SIDEBAR_WIDTH,
+};
 use crate::views::smart_clean::{render_smart_clean_view, SmartCleanAction, SmartCleanViewState};
 use crate::views::treemap::{
     render_treemap_view, TreemapAction, TreemapListingPolicy, TreemapScanDecision, TreemapViewState,
@@ -38,7 +40,7 @@ use crate::views::treemap::{
 use crate::views::widgets::status_banner;
 use eframe::egui;
 use macmaid_core::analyzer::{EntryMeasurement, IncrementalAnalyzer};
-use macmaid_core::apps::{ApplicationManager, InstalledApplication};
+use macmaid_core::apps::{AppComponent, ApplicationManager, InstalledApplication};
 use macmaid_core::browser_storage::{BrowserProfileReport, BrowserStorageInspector};
 use macmaid_core::cancellation::CancellationToken;
 use macmaid_core::config::{AppSettings, Config};
@@ -56,10 +58,10 @@ use macmaid_core::reporting::OperationRecord;
 use macmaid_core::scanner::Scanner;
 use macmaid_core::smart_downloads::{SmartDownloadsReport, SmartDownloadsScanner};
 use macmaid_core::snapshots::{SnapshotInfo, SnapshotManager};
-use macmaid_core::system::human_bytes;
+use macmaid_core::system::{human_bytes, run_command, statvfs_disk_info, DiskStats};
 use macmaid_core::update::{check_update_status, UpdateStatus};
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
@@ -84,6 +86,8 @@ enum WorkerMessage {
     CleanScanned(u64, Result<ScanResult, String>),
     AppsScanned(u64, Result<Vec<InstalledApplication>, String>),
     AppIconsLoaded(u64, Vec<(String, Option<BundleIconPixels>)>),
+    AppComponentsLoaded(u64, String, Vec<AppComponent>),
+    DiskStatsLoaded(Option<DiskStats>),
     PurgeScanned(u64, Result<Vec<ProjectArtifact>, String>),
     DeveloperScanned(u64, Result<Vec<DeveloperSection>, String>),
     MemorySampled(Result<Vec<ProcessInfo>, String>),
@@ -164,6 +168,9 @@ pub struct MacMaidGuiApp {
     /// The latest directory a navigation asked for while that worker was still exiting.
     treemap_pending: Option<PathBuf>,
     active_operation_scope: Option<String>,
+    sidebar_disk: Option<SidebarDiskSummary>,
+    disk_stats_loaded: bool,
+    app_components_generation: u64,
     logo: BrandedLogo,
 
     config: Config,
@@ -215,6 +222,9 @@ impl MacMaidGuiApp {
             treemap_job: None,
             treemap_pending: None,
             active_operation_scope: None,
+            sidebar_disk: None,
+            disk_stats_loaded: false,
+            app_components_generation: 0,
             logo: BrandedLogo::default(),
             config,
             memory_service: Arc::new(MemoryService::default()),
@@ -266,6 +276,7 @@ impl MacMaidGuiApp {
                 self.review_modal.staged = Some(operation);
                 self.review_modal.allow_extra_opt_in = allow_extra_default;
                 self.review_modal.is_executing = false;
+                self.review_modal.staged_at = Some(std::time::Instant::now());
             }
             Err(error) => self.set_error(error),
         }
@@ -557,6 +568,55 @@ impl MacMaidGuiApp {
         }
     }
 
+    /// Update cached and visible Treemap listings in place when an operation cleanly removed
+    /// exact entries with zero failures or skips; otherwise fail closed with full invalidation.
+    ///
+    /// Returns `true` when the visible canvas stayed valid without needing a disk re-walk.
+    fn update_treemap_after_operation(&mut self, report: &OperationReport) -> bool {
+        if self.treemap_job.is_some()
+            || !report.succeeded()
+            || report.skipped > 0
+            || report.removed_entries.is_empty()
+        {
+            self.invalidate_treemap_listings();
+            return false;
+        }
+
+        let trash_dir = macmaid_core::safety::dirs_home().map(|home| home.join(".Trash"));
+        let mut canvas_deltas = HashMap::new();
+        if self.treemap_state.has_scanned
+            && !self.treemap_state.is_scanning
+            && self.treemap_state.items.complete
+            && !self.treemap_state.items.walk_failed
+        {
+            for record in &report.removed_entries {
+                if record.path.parent() == Some(self.treemap_state.current_path.as_path()) {
+                    let delta = self
+                        .treemap_state
+                        .items
+                        .iter()
+                        .find(|entry| entry.path == record.path)
+                        .and_then(|entry| {
+                            (entry.state == macmaid_core::analyzer::MeasurementState::Complete)
+                                .then_some(entry.bytes)
+                        });
+                    canvas_deltas.insert(record.path.clone(), delta);
+                }
+            }
+        }
+
+        let resolved = self.treemap_cache.apply_removed_entries(
+            &report.removed_entries,
+            trash_dir.as_deref(),
+            &canvas_deltas,
+        );
+        self.treemap_state.apply_removed_entries(
+            &report.removed_entries,
+            trash_dir.as_deref(),
+            &resolved,
+        )
+    }
+
     /// Walk the Treemap directory again when the canvas is shown after an invalidation.
     ///
     /// The request is only taken while the tab is visible and no walk is running, so a mutation on
@@ -628,16 +688,26 @@ impl MacMaidGuiApp {
         });
     }
 
-    fn start_downloads_scan(&mut self, ctx: &egui::Context) {
+    fn start_downloads_scan(&mut self, min_age_days: u64, ctx: &egui::Context) {
         if self.downloads_state.is_scanning {
             return;
         }
         self.downloads_state.is_scanning = true;
         let generation = self.scan_progress.begin(ScanScope::Downloads).generation();
         self.spawn(ctx, move |tx| {
-            let result = std::panic::catch_unwind(|| SmartDownloadsScanner::scan(30, None))
-                .map_err(|_| "Downloads scanner panicked".to_string());
+            let result =
+                std::panic::catch_unwind(|| SmartDownloadsScanner::scan(min_age_days, None))
+                    .map_err(|_| "Downloads scanner panicked".to_string());
             let _ = tx.send(WorkerMessage::DownloadsScanned(generation, result));
+        });
+    }
+
+    fn start_disk_stats_probe(&self, ctx: &egui::Context) {
+        self.spawn(ctx, |tx| {
+            let stats = std::panic::catch_unwind(|| statvfs_disk_info(Path::new("/")))
+                .ok()
+                .flatten();
+            let _ = tx.send(WorkerMessage::DiskStatsLoaded(stats));
         });
     }
 
@@ -745,6 +815,34 @@ impl MacMaidGuiApp {
                 WorkerMessage::AppIconsLoaded(generation, icons) => {
                     self.app_uninstaller_state
                         .apply_app_icons(generation, icons);
+                }
+                WorkerMessage::AppComponentsLoaded(generation, bundle_id, components) => {
+                    if generation != self.app_components_generation {
+                        continue;
+                    }
+                    let selected_matches = self
+                        .app_uninstaller_state
+                        .selected_app_index
+                        .and_then(|idx| self.app_uninstaller_state.apps.get(idx))
+                        .is_some_and(|app| app.bundle_id == bundle_id);
+                    if !selected_matches {
+                        continue;
+                    }
+                    self.app_uninstaller_state.is_loading_components = false;
+                    self.app_uninstaller_state.selected_component_paths = components
+                        .iter()
+                        .filter(|component| !component.risk.contains("userData"))
+                        .map(|component| component.path.clone())
+                        .collect();
+                    self.app_uninstaller_state.app_components = components;
+                }
+                WorkerMessage::DiskStatsLoaded(stats) => {
+                    self.doctor_state.disk_stats = stats.clone();
+                    self.sidebar_disk = stats.map(|s| SidebarDiskSummary {
+                        used_bytes: s.total_bytes.saturating_sub(s.available_bytes),
+                        total_bytes: s.total_bytes,
+                        available_bytes: s.available_bytes,
+                    });
                 }
                 WorkerMessage::PurgeScanned(generation, result) => {
                     if !self
@@ -953,6 +1051,7 @@ impl MacMaidGuiApp {
                     // describing storage that has changed.
                     self.invalidate_treemap_listings();
                     self.global_status = Some((message, false));
+                    self.start_disk_stats_probe(ctx);
                     self.auto_started.remove(&NavTab::History);
                     if self.current_tab == NavTab::History {
                         self.start_history_load(ctx);
@@ -967,14 +1066,12 @@ impl MacMaidGuiApp {
                 WorkerMessage::OperationFinished(result) => {
                     self.review_modal.is_executing = false;
                     self.review_modal.staged = None;
-                    // Any operation that completed — including a partial or failed one — may have
-                    // changed what a treemap listing describes. The cache and the canvas are
-                    // dropped before anything is rebuilt, and walks that were already running are
-                    // refused.
-                    self.invalidate_treemap_listings();
+                    self.review_modal.staged_at = None;
+                    self.start_disk_stats_probe(ctx);
                     let active_scope = self.active_operation_scope.take();
                     match result {
                         Ok(report) => {
+                            let treemap_patched = self.update_treemap_after_operation(&report);
                             let mut message = format!(
                                 "{} · {} {}",
                                 self.t("Operation completed."),
@@ -996,9 +1093,12 @@ impl MacMaidGuiApp {
                                 ));
                             }
                             self.global_status = Some((message, report.failed > 0));
-                            self.refresh_after_operation(&report.scope, ctx);
+                            if !(report.scope == "analyzer" && treemap_patched) {
+                                self.refresh_after_operation(&report.scope, ctx);
+                            }
                         }
                         Err(error) => {
+                            self.invalidate_treemap_listings();
                             self.set_error(error);
                             if let Some(scope) = active_scope {
                                 self.refresh_after_operation(&scope, ctx);
@@ -1090,7 +1190,9 @@ impl MacMaidGuiApp {
             }
             NavTab::DuplicateFinder => self.start_duplicate_scan(ctx),
             NavTab::LargeFiles => self.start_large_file_scan(ctx),
-            NavTab::SmartDownloads => self.start_downloads_scan(ctx),
+            NavTab::SmartDownloads => {
+                self.start_downloads_scan(self.downloads_state.min_age_days, ctx)
+            }
             NavTab::HealthDoctor => self.start_doctor(ctx),
             NavTab::BrowserPrivacy => self.start_browser_scan(ctx),
             NavTab::History => self.start_history_load(ctx),
@@ -1114,7 +1216,9 @@ impl MacMaidGuiApp {
             }
             ("duplicates", NavTab::DuplicateFinder) => self.start_duplicate_scan(ctx),
             ("large-files", NavTab::LargeFiles) => self.start_large_file_scan(ctx),
-            ("downloads", NavTab::SmartDownloads) => self.start_downloads_scan(ctx),
+            ("downloads", NavTab::SmartDownloads) => {
+                self.start_downloads_scan(self.downloads_state.min_age_days, ctx)
+            }
             ("browser", NavTab::BrowserPrivacy) => self.start_browser_scan(ctx),
             ("snapshots", NavTab::HealthDoctor) => self.start_doctor(ctx),
             _ => {}
@@ -1122,6 +1226,10 @@ impl MacMaidGuiApp {
     }
 
     fn maybe_start_initial_scan(&mut self, ctx: &egui::Context) {
+        if !self.disk_stats_loaded {
+            self.disk_stats_loaded = true;
+            self.start_disk_stats_probe(ctx);
+        }
         if !self.auto_started.insert(self.current_tab) {
             return;
         }
@@ -1151,6 +1259,29 @@ impl MacMaidGuiApp {
         match action {
             AppUninstallerAction::None => {}
             AppUninstallerAction::RefreshApps => self.start_app_scan(ctx),
+            AppUninstallerAction::SelectApp(index) => {
+                let Some(bundle_id) = self
+                    .app_uninstaller_state
+                    .apps
+                    .get(index)
+                    .map(|app| app.bundle_id.clone())
+                else {
+                    self.app_uninstaller_state.is_loading_components = false;
+                    return;
+                };
+                self.app_components_generation = self.app_components_generation.wrapping_add(1);
+                let generation = self.app_components_generation;
+                self.app_uninstaller_state.is_loading_components = true;
+                self.spawn(ctx, move |tx| {
+                    let components = std::panic::catch_unwind(|| {
+                        ApplicationManager::scan_app_components(&bundle_id)
+                    })
+                    .unwrap_or_default();
+                    let _ = tx.send(WorkerMessage::AppComponentsLoaded(
+                        generation, bundle_id, components,
+                    ));
+                });
+            }
             AppUninstallerAction::StageUninstall { app, components } => self.open_review(
                 OperationService::default().stage_uninstall(app, components),
                 false,
@@ -1199,6 +1330,18 @@ impl MacMaidGuiApp {
             TreemapAction::TriggerScan(path) => {
                 self.show_treemap_directory(path, TreemapListingPolicy::RefreshFromDisk, ctx)
             }
+            TreemapAction::RevealInFinder(path) => {
+                if let Some(target) = path.to_str().map(str::to_string) {
+                    self.spawn(ctx, move |_| {
+                        let _ = run_command(
+                            "/usr/bin/open",
+                            &["-R", &target],
+                            Duration::from_secs(5),
+                            None,
+                        );
+                    });
+                }
+            }
             TreemapAction::StageTrash(path) => self.open_review(
                 OperationService::default()
                     .stage_trash(macmaid_core::operations::TrashSource::Analyzer, vec![path]),
@@ -1233,7 +1376,7 @@ impl MacMaidGuiApp {
     fn handle_downloads_action(&mut self, action: SmartDownloadsAction, ctx: &egui::Context) {
         match action {
             SmartDownloadsAction::None => {}
-            SmartDownloadsAction::TriggerScan(_) => self.start_downloads_scan(ctx),
+            SmartDownloadsAction::TriggerScan(days) => self.start_downloads_scan(days, ctx),
             SmartDownloadsAction::StageTrash(paths) => self.open_review(
                 OperationService::default()
                     .stage_trash(macmaid_core::operations::TrashSource::Download, paths),
@@ -1327,6 +1470,7 @@ impl MacMaidGuiApp {
             ModalAction::Cancel => {
                 if !self.review_modal.is_executing {
                     self.review_modal.staged = None;
+                    self.review_modal.staged_at = None;
                     self.review_modal.allow_extra_opt_in = false;
                 }
             }
@@ -1372,12 +1516,13 @@ impl eframe::App for MacMaidGuiApp {
                     .inner_margin(egui::Margin::symmetric(12, 0)),
             )
             .show(ctx, |ui| {
-                render_sidebar(
+                render_sidebar_with_status(
                     ui,
                     &mut self.current_tab,
                     self.language,
                     &mut self.theme_mode,
                     logo,
+                    self.sidebar_disk.as_ref(),
                 );
             });
 
@@ -1548,9 +1693,11 @@ impl eframe::App for MacMaidGuiApp {
             // The indeterminate bar is positioned from frame time, so the visible strip needs a
             // steady repaint; every other busy state is fine with a slow tick.
             ctx.request_repaint_after(Duration::from_millis(40));
-        } else if self.review_modal.is_executing
+        } else if self.review_modal.staged.is_some()
+            || self.review_modal.is_executing
             || self.smart_clean_state.is_scanning
             || self.app_uninstaller_state.is_loading
+            || self.app_uninstaller_state.is_loading_components
             || self.project_purge_state.is_scanning
             || self.developer_state.is_scanning
             || self.memory_state.is_refreshing
@@ -1958,5 +2105,159 @@ mod tests {
             Some(fresh_generation),
             "one entry must start one walk, not one per frame"
         );
+    }
+
+    #[test]
+    fn successful_analyzer_trash_patches_treemap_without_starting_a_new_walk() {
+        let home = macmaid_core::safety::dirs_home().expect("home");
+        let downloads = home.join("Downloads");
+        let trash = home.join(".Trash");
+        let removed = downloads.join("Stale.dmg");
+        let kept = downloads.join("Keep.txt");
+
+        let mut app = app_showing(downloads.clone());
+        let ctx = egui::Context::default();
+        let epoch0 = app.treemap_cache.epoch();
+        let home_listing = TreemapListing::from_parts(
+            vec![
+                DirectoryEntry {
+                    name: "Downloads".into(),
+                    path: downloads.clone(),
+                    bytes: 10_000,
+                    is_dir: true,
+                    state: MeasurementState::Complete,
+                },
+                DirectoryEntry {
+                    name: ".Trash".into(),
+                    path: trash.clone(),
+                    bytes: 200,
+                    is_dir: true,
+                    state: MeasurementState::Complete,
+                },
+            ],
+            Vec::new(),
+            true,
+        );
+        let downloads_listing = TreemapListing::from_parts(
+            vec![
+                DirectoryEntry {
+                    name: "Stale.dmg".into(),
+                    path: removed.clone(),
+                    bytes: 4_000,
+                    is_dir: false,
+                    state: MeasurementState::Complete,
+                },
+                DirectoryEntry {
+                    name: "Keep.txt".into(),
+                    path: kept.clone(),
+                    bytes: 6_000,
+                    is_dir: false,
+                    state: MeasurementState::Complete,
+                },
+            ],
+            Vec::new(),
+            true,
+        );
+        assert_eq!(
+            app.treemap_cache
+                .store_walk(epoch0, home.clone(), home_listing),
+            TreemapStoreOutcome::Retained
+        );
+        assert_eq!(
+            app.treemap_cache
+                .store_walk(epoch0, downloads.clone(), downloads_listing.clone()),
+            TreemapStoreOutcome::Retained
+        );
+        assert!(app
+            .treemap_state
+            .adopt_listing(&downloads, downloads_listing));
+
+        let report = OperationReport {
+            scope: "analyzer".into(),
+            title: "Move to Trash".into(),
+            processed_bytes: 4_000,
+            trashed_bytes: 4_000,
+            removed_entries: vec![macmaid_core::operations::RemovedEntryRecord {
+                path: removed,
+                bytes: 4_000,
+                moved_to_trash: true,
+            }],
+            ..OperationReport::default()
+        };
+        app.worker_tx
+            .send(WorkerMessage::OperationFinished(Ok(report)))
+            .expect("send");
+        app.poll_workers(&ctx);
+
+        assert!(
+            app.treemap_job.is_none(),
+            "clean removal must patch in place instead of spawning a new disk walk"
+        );
+        assert!(!app.treemap_state.is_scanning);
+        assert!(!app.treemap_state.pending_refresh);
+        assert_eq!(app.treemap_state.items.len(), 1);
+        assert_eq!(app.treemap_state.items[0].path, kept);
+
+        let updated_home = app
+            .treemap_cache
+            .get(&home)
+            .expect("ancestor remains cached");
+        assert_eq!(
+            updated_home
+                .iter()
+                .find(|entry| entry.path == downloads)
+                .expect("Downloads")
+                .bytes,
+            6_000
+        );
+        assert_eq!(
+            updated_home
+                .iter()
+                .find(|entry| entry.path == trash)
+                .expect(".Trash")
+                .bytes,
+            4_200
+        );
+    }
+
+    #[test]
+    fn failed_analyzer_operation_falls_back_to_full_invalidation() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let missing = fixture.path().join("missing-dir");
+        let mut app = app_showing(missing.clone());
+        let ctx = egui::Context::default();
+        let epoch0 = app.treemap_cache.epoch();
+        let dir_listing = TreemapListing::from_parts(
+            vec![DirectoryEntry {
+                name: "Item".into(),
+                path: missing.join("Item"),
+                bytes: 1_000,
+                is_dir: false,
+                state: MeasurementState::Complete,
+            }],
+            Vec::new(),
+            true,
+        );
+        assert_eq!(
+            app.treemap_cache
+                .store_walk(epoch0, missing.clone(), dir_listing.clone()),
+            TreemapStoreOutcome::Retained
+        );
+        assert!(app.treemap_state.adopt_listing(&missing, dir_listing));
+
+        let report = OperationReport {
+            scope: "analyzer".into(),
+            title: "Move to Trash".into(),
+            failed: 1,
+            ..OperationReport::default()
+        };
+        app.worker_tx
+            .send(WorkerMessage::OperationFinished(Ok(report)))
+            .expect("send");
+        app.poll_workers(&ctx);
+
+        assert!(app.treemap_cache.is_empty());
+        assert!(app.treemap_state.items.is_empty());
+        assert!(app.treemap_state.is_scanning || app.treemap_state.pending_refresh);
     }
 }
