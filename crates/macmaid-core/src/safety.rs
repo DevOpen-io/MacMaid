@@ -92,12 +92,10 @@ impl PathSafety {
                 home.join(".cache/pypoetry"),
                 home.join(".npm"),
                 home.join(".gradle/caches"),
-                home.join(".m2/repository"),
                 home.join(".cargo/registry/cache"),
                 home.join(".cargo/git/db"),
                 home.join(".bun/install/cache"),
                 home.join("Library/pnpm/store"),
-                home.join(".pub-cache"),
                 home.join(".Trash"),
             ];
             roots.extend(extra_allowed_roots);
@@ -176,10 +174,15 @@ impl PathSafety {
             if parent == Path::new("/") || parent.as_os_str().is_empty() {
                 break;
             }
-            if let Ok(meta) = std::fs::symlink_metadata(parent) {
-                if meta.file_type().is_symlink() {
+            match std::fs::symlink_metadata(parent) {
+                Ok(meta) if meta.file_type().is_symlink() => {
                     return Err(PathSafetyError::SymlinkedAncestor(parent.to_path_buf()));
                 }
+                Ok(_) => {}
+                // A missing ancestor cannot redirect anything. Any other failure (for example a
+                // permission error) means the ancestor could not be proven to be a real directory.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(PathSafetyError::TargetUnavailable(parent.to_path_buf())),
             }
             current = parent.parent();
         }
@@ -326,6 +329,8 @@ impl PathSafety {
             ));
         }
 
+        // APFS names are case-insensitive, so every protection below compares case-folded
+        // components: `~/library/Keychains` is the same directory as `~/Library/Keychains`.
         let protected_anchors = [
             "Library",
             "Applications",
@@ -338,42 +343,18 @@ impl PathSafety {
             "Music",
         ];
         for anchor in protected_anchors {
-            let anchor_path = home.join(anchor);
-            if path == anchor_path {
+            if same_path_ignoring_case(&path, &home.join(anchor)) {
                 return Err(PathSafetyError::ProtectedHomeAnchor(path));
             }
         }
 
-        let home_library = home.join("Library");
-        if path.starts_with(&home_library) {
+        if starts_with_ignoring_case(&path, &home.join("Library")) {
             return Err(PathSafetyError::ProtectedLibraryContent(path));
         }
 
-        let protected_roots = [
-            home.join(".ssh"),
-            home.join(".gnupg"),
-            home.join(".aws"),
-            home.join(".kube"),
-            home.join(".docker"),
-            home.join(".azure"),
-            home.join(".gcloud"),
-            home.join(".terraform.d"),
-            home.join(".password-store"),
-            home.join(".local/share/keyrings"),
-            home.join(".1password"),
-            home.join(".bitwarden"),
-            home.join(".netrc"),
-            home.join(".npmrc"),
-            home.join(".pypirc"),
-            home.join(".git-credentials"),
-            home.join(".vault-token"),
-            home.join(".config"),
-            home.join("Library/Logs/MacMaid"),
-            home.join(".Trash"),
-        ];
-        if protected_roots
+        if protected_home_roots(&home)
             .iter()
-            .any(|root| path == *root || path.starts_with(root))
+            .any(|root| starts_with_ignoring_case(&path, root))
         {
             return Err(PathSafetyError::ProtectedPath(path));
         }
@@ -495,26 +476,179 @@ impl PathSafety {
     }
 }
 
+/// The current user's home folder, taken from `HOME`.
+///
+/// `HOME` is deliberately the source: the test harness and the sandboxed test runner isolate every
+/// destructive test by pointing `HOME` at a disposable fixture, so resolving the home folder from
+/// the account database instead would aim those tests at the real home folder.
 pub fn dirs_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
+/// Credential, key, history and wallet locations below the home folder that no user-file
+/// cleanup may move, even when the user selects them by hand.
+pub fn protected_home_roots(home: &Path) -> Vec<PathBuf> {
+    [
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+        ".docker",
+        ".azure",
+        ".gcloud",
+        ".config/gcloud",
+        ".terraform.d",
+        ".password-store",
+        ".local/share",
+        ".1password",
+        ".bitwarden",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".git-credentials",
+        ".gitconfig",
+        ".vault-token",
+        ".config",
+        ".zsh_history",
+        ".bash_history",
+        ".zshrc",
+        ".bashrc",
+        ".bash_profile",
+        ".profile",
+        ".android",
+        ".cargo/credentials",
+        ".cargo/credentials.toml",
+        ".gradle/gradle.properties",
+        ".m2/settings.xml",
+        ".electrum",
+        ".bitcoin",
+        ".ethereum",
+        ".monero",
+        ".lima",
+        ".colima",
+        ".orbstack",
+        ".minikube",
+        ".ollama",
+        "Library/Logs/MacMaid",
+        ".Trash",
+    ]
+    .iter()
+    .map(|relative| home.join(relative))
+    .collect()
+}
+
+/// Package and document-bundle suffixes whose contents are one unit for the user. A file inside
+/// one of them is never offered on its own, and the package itself is never treated as a folder
+/// of loose files.
+pub const PROTECTED_PACKAGE_SUFFIXES: &[&str] = &[
+    ".app",
+    ".photoslibrary",
+    ".photolibrary",
+    ".musiclibrary",
+    ".tvlibrary",
+    ".aplibrary",
+    ".migratedphotolibrary",
+    ".imovielibrary",
+    ".fcpbundle",
+    ".logicx",
+    ".band",
+    ".lrdata",
+    ".lrlibrary",
+    ".bundle",
+    ".framework",
+    ".plugin",
+    ".kext",
+    ".keychain",
+    ".keychain-db",
+    ".sparsebundle",
+    ".sparseimage",
+    ".backupbundle",
+    ".pvm",
+    ".vmwarevm",
+    ".utm",
+    ".vbox",
+    ".xcarchive",
+    ".xcodeproj",
+    ".xcworkspace",
+    ".playground",
+    ".rtfd",
+    ".pages",
+    ".numbers",
+    ".key",
+    ".dtbase2",
+    ".scriv",
+];
+
+/// Folder names without a package suffix that are still managed libraries.
+const PROTECTED_LIBRARY_NAMES: &[&str] = &["photo booth library", "virtualbox vms"];
+
+/// Whether one path component names a package or managed library (case-insensitive).
+pub fn is_protected_package_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    PROTECTED_PACKAGE_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+        || PROTECTED_LIBRARY_NAMES.contains(&lower.as_str())
+}
+
+/// Component-wise prefix test that ignores letter case, because APFS names are case-insensitive.
+///
+/// Use it only to *deny* (protect) a path. Allow-root matching stays exact, so a differently cased
+/// spelling can only ever be refused, never admitted.
+pub fn starts_with_ignoring_case(path: &Path, root: &Path) -> bool {
+    let mut path_components = path.components();
+    for root_component in root.components() {
+        let Some(path_component) = path_components.next() else {
+            return false;
+        };
+        if path_component.as_os_str().to_string_lossy().to_lowercase()
+            != root_component.as_os_str().to_string_lossy().to_lowercase()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whole-path equality that ignores letter case. Deny-side only, like
+/// [`starts_with_ignoring_case`].
+pub fn same_path_ignoring_case(a: &Path, b: &Path) -> bool {
+    a.components().count() == b.components().count() && starts_with_ignoring_case(a, b)
+}
+
+/// Packages that may never be a cleanup target themselves, not only never be entered.
+const NEVER_A_TARGET_SUFFIXES: &[&str] = &[
+    ".app",
+    ".photoslibrary",
+    ".photolibrary",
+    ".musiclibrary",
+    ".tvlibrary",
+    ".bundle",
+    ".framework",
+    ".keychain",
+    ".keychain-db",
+];
+
+/// A path is refused when any folder above it is a package or managed library (a file inside one
+/// is never moved on its own), or when it is itself an application, a media library, a bundle or
+/// a keychain. Other packages — a virtual machine, a disk image bundle, a Keynote file — may still
+/// be moved to the Trash as a whole when the user selects them deliberately.
 fn has_protected_bundle_component(home: &Path, path: &Path) -> bool {
     let Ok(rel) = path.strip_prefix(home) else {
         return false;
     };
-    rel.components().any(|component| {
-        let name = component.as_os_str().to_string_lossy().to_lowercase();
-        name.ends_with(".app")
-            || name.ends_with(".photoslibrary")
-            || name.ends_with(".photolibrary")
-            || name.ends_with(".musiclibrary")
-            || name.ends_with(".tvlibrary")
-            || name.ends_with(".bundle")
-            || name.ends_with(".framework")
-            || name.ends_with(".keychain")
-            || name.ends_with(".keychain-db")
-    })
+    let components: Vec<String> = rel
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().to_string())
+        .collect();
+    let Some((last, ancestors)) = components.split_last() else {
+        return false;
+    };
+    let last = last.to_lowercase();
+    ancestors.iter().any(|name| is_protected_package_name(name))
+        || NEVER_A_TARGET_SUFFIXES
+            .iter()
+            .any(|suffix| last.ends_with(suffix))
 }
 
 /// Refuse a Trash target whose native path cannot be written back losslessly.

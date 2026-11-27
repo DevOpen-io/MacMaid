@@ -63,6 +63,24 @@ impl AppUninstallerViewState {
             Ok(apps) => {
                 self.icons
                     .sync_inventory(apps.iter().map(|app| app.path.as_str()));
+                // The selection is an index into the list, so a refreshed list that moved the
+                // selected application would pair another app with these components. Keep the
+                // selection only when the same bundle is still at the same index.
+                let previous = self
+                    .selected_app_index
+                    .and_then(|index| self.apps.get(index))
+                    .map(|app| app.path.clone());
+                let still_same = match (self.selected_app_index, previous) {
+                    (Some(index), Some(path)) => {
+                        apps.get(index).is_some_and(|app| app.path == path)
+                    }
+                    _ => false,
+                };
+                if !still_same {
+                    self.selected_app_index = None;
+                    self.app_components.clear();
+                    self.selected_component_paths.clear();
+                }
                 self.apps = apps;
                 None
             }

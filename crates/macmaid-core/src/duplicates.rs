@@ -9,7 +9,11 @@ use walkdir::WalkDir;
 
 use crate::cancellation::CancellationToken;
 use crate::config::Config;
-use crate::scan_utils::{is_excluded_directory, is_excluded_file, safe_user_scan_roots};
+use crate::safety::dirs_home;
+use crate::scan_utils::{
+    is_excluded_directory, is_excluded_file, is_icloud_dataless, is_version_controlled_tree,
+    safe_user_scan_roots,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,8 +66,13 @@ impl DuplicateFinder {
                 .follow_links(false)
                 .into_iter()
                 .filter_entry(|entry| {
-                    entry.depth() == 0
-                        || (!entry.file_type().is_symlink() && !is_excluded_directory(entry.path()))
+                    let walkable = entry.depth() == 0
+                        || (!entry.file_type().is_symlink()
+                            && !is_excluded_directory(entry.path()));
+                    // A version-controlled working tree is skipped whole: its files belong to the
+                    // project, and two clones are not copies to thin out file by file.
+                    walkable
+                        && !(entry.file_type().is_dir() && is_version_controlled_tree(entry.path()))
                 });
             for entry in walker.filter_map(Result::ok) {
                 if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -160,8 +169,9 @@ impl DuplicateFinder {
         }
 
         let mut results = Vec::new();
-        for ((size, hash), files) in full_groups {
+        for ((size, hash), mut files) in full_groups {
             if files.len() >= 2 {
+                order_by_keeper_preference(&mut files);
                 results.push(DuplicateGroup { hash, size, files });
             }
         }
@@ -193,7 +203,10 @@ impl DuplicateFinder {
         Ok(arr)
     }
 
-    fn hash_full(path: &Path, cancellation: Option<&CancellationToken>) -> io::Result<String> {
+    pub(crate) fn hash_full(
+        path: &Path,
+        cancellation: Option<&CancellationToken>,
+    ) -> io::Result<String> {
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -219,14 +232,156 @@ impl DuplicateFinder {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn is_icloud_dataless(meta: &std::fs::Metadata) -> bool {
-    use std::os::macos::fs::MetadataExt as MacosMetadataExt;
-    const SF_DATALESS: u32 = 0x4000_0000;
-    (meta.st_flags() & SF_DATALESS) != 0
+/// Order the files of one duplicate group so the copy to keep comes first.
+///
+/// The kept copy is the one in the most deliberate location: Pictures, then Documents, then
+/// Desktop, then any other folder, and Downloads last. Within one location the oldest file is kept
+/// (it is most likely the original), then the shortest path, then the path text, so the order is
+/// stable. Every view that pre-selects redundant copies uses this order through
+/// [`redundant_copies`].
+pub fn order_by_keeper_preference(files: &mut [String]) {
+    let home = dirs_home();
+    let rank = |path: &str| -> u8 {
+        let Some(home) = home.as_ref() else {
+            return 3;
+        };
+        let path = Path::new(path);
+        let under = |name: &str| path.starts_with(home.join(name));
+        if under("Pictures") {
+            0
+        } else if under("Documents") {
+            1
+        } else if under("Desktop") {
+            2
+        } else if under("Downloads") {
+            4
+        } else {
+            3
+        }
+    };
+    let modified = |path: &str| {
+        std::fs::symlink_metadata(path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    };
+    files.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| modified(a).cmp(&modified(b)))
+            .then_with(|| a.len().cmp(&b.len()))
+            .then_with(|| a.cmp(b))
+    });
 }
 
-#[cfg(not(target_os = "macos"))]
-fn is_icloud_dataless(_meta: &std::fs::Metadata) -> bool {
-    false
+/// Every copy except the preferred one of each group, as a starting selection for review.
+pub fn redundant_copies(groups: &[DuplicateGroup]) -> Vec<String> {
+    groups
+        .iter()
+        .flat_map(|group| group.files.iter().skip(1).cloned())
+        .collect()
+}
+
+/// How thoroughly [`verify_duplicate_selection`] re-reads the files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DuplicateCheck {
+    /// Metadata only: type, size and identity. Cheap enough for staging on the UI thread.
+    Metadata,
+    /// Metadata plus a full SHA-256 of every selected copy and of the kept copy. Used right
+    /// before anything moves.
+    Content,
+}
+
+/// Prove that trashing `selected` leaves a byte-identical copy of every touched group.
+///
+/// Each selected file must still be a regular, non-symlinked file of the group's size (and, with
+/// [`DuplicateCheck::Content`], of the group's hash). Each touched group must keep at least one
+/// unselected copy that is a regular, non-symlinked file of the same size and hash on a different
+/// inode than every selected copy, so a hard link or a symlink to the selected file never counts
+/// as the surviving copy. Any doubt fails closed.
+pub fn verify_duplicate_selection(
+    groups: &[DuplicateGroup],
+    selected: &[PathBuf],
+    check: DuplicateCheck,
+) -> Result<(), String> {
+    let selected_strings: Vec<String> = selected
+        .iter()
+        .map(|path| path.to_string_lossy().to_string())
+        .collect();
+    for path in &selected_strings {
+        if !groups.iter().any(|group| group.files.contains(path)) {
+            return Err(format!(
+                "Selected path is not part of a reviewed duplicate group: {path}"
+            ));
+        }
+    }
+
+    for group in groups {
+        let chosen: Vec<&String> = group
+            .files
+            .iter()
+            .filter(|file| selected_strings.contains(file))
+            .collect();
+        if chosen.is_empty() {
+            continue;
+        }
+        if chosen.len() == group.files.len() {
+            return Err("At least one copy in every duplicate group must be preserved".into());
+        }
+
+        let mut chosen_identities = Vec::with_capacity(chosen.len());
+        for file in &chosen {
+            let meta = regular_file_metadata(file)
+                .ok_or_else(|| format!("Duplicate selection changed before execution: {file}"))?;
+            if meta.len() != group.size {
+                return Err(format!(
+                    "Duplicate copy is no longer identical to its group: {file}"
+                ));
+            }
+            if check == DuplicateCheck::Content
+                && DuplicateFinder::hash_full(Path::new(file.as_str()), None)
+                    .ok()
+                    .as_deref()
+                    != Some(group.hash.as_str())
+            {
+                return Err(format!(
+                    "Duplicate copy is no longer identical to its group: {file}"
+                ));
+            }
+            chosen_identities.push((meta.dev(), meta.ino()));
+        }
+
+        let survivor = group
+            .files
+            .iter()
+            .filter(|file| !selected_strings.contains(file))
+            .any(|file| {
+                let Some(meta) = regular_file_metadata(file) else {
+                    return false;
+                };
+                if meta.len() != group.size || chosen_identities.contains(&(meta.dev(), meta.ino()))
+                {
+                    return false;
+                }
+                check == DuplicateCheck::Metadata
+                    || DuplicateFinder::hash_full(Path::new(file.as_str()), None)
+                        .ok()
+                        .as_deref()
+                        == Some(group.hash.as_str())
+            });
+        if !survivor {
+            return Err(
+                "Duplicate cleanup cancelled because no verified surviving copy remains".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Metadata of a regular, non-symlinked file owned by the current user.
+fn regular_file_metadata(path: &str) -> Option<std::fs::Metadata> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
+        return None;
+    }
+    Some(meta)
 }

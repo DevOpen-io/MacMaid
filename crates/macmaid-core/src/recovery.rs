@@ -31,7 +31,10 @@ impl RecoveryCenter {
             }
             if let (Some(trash_str), Some(orig_str)) = (&record.trash_path, &record.path) {
                 let trash_path = PathBuf::from(trash_str);
-                let exists = trash_path.exists();
+                // Only the item MacMaid moved there counts: a later item that reused the same
+                // Trash name is not offered for restore to this record's original location.
+                let exists = trash_path.exists()
+                    && identity_matches(record.trash_identity.as_deref(), &trash_path);
                 restorable.push(RestorableItem {
                     operation_id: record.operation_id,
                     timestamp: record.timestamp,
@@ -68,6 +71,21 @@ impl RecoveryCenter {
                 destination.display()
             ));
         }
+        let recorded_identity = AuditLogger::default()
+            .read_history(usize::MAX)
+            .into_iter()
+            .find(|record| {
+                record.event_type.as_deref() == Some("item")
+                    && record.status == "success"
+                    && record.trash_path.as_deref() == verified_trash.to_str()
+            })
+            .and_then(|record| record.trash_identity);
+        if !identity_matches(recorded_identity.as_deref(), &verified_trash) {
+            return Err(format!(
+                "The item in Trash is no longer the one MacMaid moved there: {}",
+                verified_trash.display()
+            ));
+        }
 
         let authorize = || -> Result<(), crate::safety::PathSafetyError> {
             PathSafety::validate_restore_source(&verified_trash)?;
@@ -83,5 +101,16 @@ impl RecoveryCenter {
             )
             .map_err(|error| error.to_string())?;
         Ok(destination)
+    }
+}
+
+/// Whether the item at `trash_path` is the one an audit record describes. Records written before
+/// identities were recorded carry none and are accepted as before.
+fn identity_matches(recorded: Option<&str>, trash_path: &Path) -> bool {
+    match recorded {
+        None => true,
+        Some(expected) => {
+            crate::reporting::trash_identity_of(trash_path).as_deref() == Some(expected)
+        }
     }
 }

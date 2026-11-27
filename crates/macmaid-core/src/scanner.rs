@@ -16,6 +16,40 @@ use crate::system::{size_of, which};
 const MIN_CACHE_BYTES: u64 = 1024;
 const MIN_LOG_BYTES: u64 = 512 * 1024;
 
+/// A `/private/tmp` entry younger than this may still belong to running work (a clone, a build or
+/// a download), so the temporary-file sweep leaves it alone.
+pub const TEMP_MIN_AGE: Duration = Duration::from_secs(3 * 86400);
+
+/// The only Homebrew executables Smart Clean may run, and only as `brew cleanup`.
+pub const BREW_EXECUTABLES: &[&str] = &["/opt/homebrew/bin/brew", "/usr/local/bin/brew"];
+
+/// `~/Library/Caches` children the generic user-cache sweep never offers.
+///
+/// Some of them hold state that is not regenerable (IDE local history, Poetry virtual
+/// environments, Deno local storage), some are browser caches that are only cleaned through the
+/// browser inventory with the browser closed, and some are developer caches that have their own
+/// reviewed section. Matching is case-insensitive because APFS names are.
+const USER_CACHE_SWEEP_EXCLUDED: &[&str] = &[
+    "cloudkit",
+    "geoservices",
+    "passkit",
+    "familycircle",
+    "addressbook",
+    "calendar",
+    "contacts",
+    "jetbrains",
+    "google",
+    "pypoetry",
+    "deno",
+    "pip",
+    "firefox",
+    "mozilla",
+    "bravesoftware",
+    "microsoft edge",
+    "chromium",
+    "com.apple.safari",
+];
+
 #[derive(Default)]
 pub struct Scanner {
     pub config: Config,
@@ -83,23 +117,14 @@ impl Scanner {
                         }
                         let name = entry.file_name().to_string_lossy().to_string();
 
-                        // Skip internal Apple caches that should not be deleted blindly.
-                        if name.starts_with("com.apple.")
-                            || matches!(
-                                name.as_str(),
-                                "CloudKit"
-                                    | "GeoServices"
-                                    | "PassKit"
-                                    | "FamilyCircle"
-                                    | "AddressBook"
-                                    | "Calendar"
-                                    | "Contacts"
-                            )
-                        {
+                        // Skip internal Apple caches, caches that hold real state and caches that
+                        // have their own reviewed cleanup route.
+                        if !is_user_cache_sweep_candidate(&name) {
                             continue;
                         }
                         if self.config.is_protected(&path).unwrap_or(true)
                             || self.safety.validate_deletion_path(&path).is_err()
+                            || self.safety.allowed_roots.contains(&path)
                         {
                             continue;
                         }
@@ -280,7 +305,7 @@ impl Scanner {
                         Some(trash_dir),
                         bytes,
                         RiskLevel::Aggressive,
-                        "Permanently removes items already moved to Trash",
+                        "Permanently deletes the items in Trash; each item is listed for review",
                         CleanupAction::remove_children(),
                     ));
                 }
@@ -314,6 +339,9 @@ impl Scanner {
                         }
                         let file_name = entry.file_name().to_string_lossy().to_string();
                         if file_name.starts_with("com.apple.") {
+                            continue;
+                        }
+                        if !is_old_enough_for_temp_cleanup(&meta) {
                             continue;
                         }
                         if self.config.is_protected(&path).unwrap_or(true) {
@@ -445,7 +473,9 @@ impl Scanner {
             ));
         }
 
-        if let Some(brew) = which("brew") {
+        if let Some(brew) = which("brew").filter(|brew| {
+            validate_brew_cleanup_command(&brew.to_string_lossy(), &["cleanup".to_string()]).is_ok()
+        }) {
             items.push(CleanupItem::new(
                 CleanupCategory::PackageManagers,
                 "Homebrew Cleanup",
@@ -511,4 +541,138 @@ pub fn scan_installers(older_than_days: u64) -> Vec<CleanupItem> {
         }
     }
     items
+}
+
+/// Whether a direct child of `~/Library/Caches` may be offered by the generic user-cache sweep.
+pub fn is_user_cache_sweep_candidate(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    !lower.starts_with("com.apple.") && !USER_CACHE_SWEEP_EXCLUDED.contains(&lower.as_str())
+}
+
+/// Whether a `/private/tmp` entry is old enough that no running work is likely to own it.
+fn is_old_enough_for_temp_cleanup(meta: &fs::Metadata) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age >= TEMP_MIN_AGE)
+}
+
+/// The only manager command Smart Clean runs: `brew cleanup` from a standard Homebrew prefix.
+///
+/// A pure check, so a test can prove the refusal without ever starting a process.
+pub fn validate_brew_cleanup_command(executable: &str, arguments: &[String]) -> Result<(), String> {
+    if !BREW_EXECUTABLES.contains(&executable) {
+        return Err(format!("Unrecognized cleanup command: {executable}"));
+    }
+    if arguments != ["cleanup"] {
+        return Err(format!(
+            "Unrecognized cleanup command arguments: {}",
+            arguments.join(" ")
+        ));
+    }
+    Ok(())
+}
+
+/// Check one Smart Clean item against the rule of the scanner that produced it.
+///
+/// Execution and staging both run this, so an item that was forged, edited or became stale
+/// (another location, another action, a cache that is now excluded) is refused instead of being
+/// handed to the generic cleaner, whose allowlist is wider than any single scanner.
+pub fn revalidate_cleanup_item(item: &CleanupItem) -> Result<(), String> {
+    revalidate_cleanup_items(std::slice::from_ref(item))
+        .pop()
+        .unwrap_or_else(|| Err("no item to revalidate".into()))
+}
+
+/// [`revalidate_cleanup_item`] for a whole batch, reading the browser inventory at most once.
+pub fn revalidate_cleanup_items(items: &[CleanupItem]) -> Vec<Result<(), String>> {
+    let mut browser_inventory = None;
+    items
+        .iter()
+        .map(|item| revalidate_with(item, &mut browser_inventory))
+        .collect()
+}
+
+fn revalidate_with(
+    item: &CleanupItem,
+    browser_inventory: &mut Option<std::collections::HashSet<PathBuf>>,
+) -> Result<(), String> {
+    use crate::models::ActionType;
+
+    let home = dirs_home()
+        .and_then(|home| PathSafety::lexical(home).ok())
+        .ok_or("Home directory unavailable")?;
+    let path = match &item.path {
+        Some(path) => Some(PathSafety::lexical(path).map_err(|error| error.to_string())?),
+        None => None,
+    };
+    let kind = item.action.kind;
+    let parent_is = |root: PathBuf| path.as_deref().and_then(Path::parent) == Some(root.as_path());
+    let name = path
+        .as_deref()
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let accepted = match item.category {
+        CleanupCategory::UserCaches => {
+            kind == ActionType::RemovePath
+                && parent_is(home.join("Library/Caches"))
+                && is_user_cache_sweep_candidate(&name)
+        }
+        CleanupCategory::Logs => {
+            (kind == ActionType::RemovePath && parent_is(home.join("Library/Logs")))
+                || (kind == ActionType::RemoveChildren
+                    && path.as_deref() == Some(home.join("Library/DiagnosticReports").as_path()))
+        }
+        CleanupCategory::AppCaches => {
+            kind == ActionType::RemovePath
+                && parent_is(home.join("Library/Saved Application State"))
+        }
+        CleanupCategory::BrowserCaches => {
+            kind == ActionType::RemoveChildren
+                && path.as_ref().is_some_and(|path| {
+                    let known = browser_inventory
+                        .get_or_insert_with(BrowserStorageInspector::known_cache_paths);
+                    BrowserStorageInspector::validate_cache_paths_against(
+                        known,
+                        std::slice::from_ref(path),
+                    )
+                    .is_ok()
+                })
+        }
+        CleanupCategory::Installers => {
+            let lower = name.to_lowercase();
+            kind == ActionType::MoveToTrash
+                && (parent_is(home.join("Downloads")) || parent_is(home.join("Desktop")))
+                && (lower.ends_with(".dmg") || lower.ends_with(".pkg") || lower.ends_with(".iso"))
+        }
+        CleanupCategory::Developer | CleanupCategory::PackageManagers => match kind {
+            ActionType::RemoveChildren => path.as_ref().is_some_and(|path| {
+                DeveloperStorageCenter::cleanable_section_paths().contains(path)
+                    && DeveloperStorageCenter::validate_developer_path(path).is_ok()
+            }),
+            ActionType::Command => {
+                return validate_brew_cleanup_command(
+                    item.action.executable.as_deref().unwrap_or_default(),
+                    &item.action.arguments,
+                );
+            }
+            _ => false,
+        },
+        CleanupCategory::Trash => kind == ActionType::RemovePath && parent_is(home.join(".Trash")),
+        CleanupCategory::Temporary => {
+            kind == ActionType::RemovePath
+                && parent_is(PathBuf::from("/private/tmp"))
+                && path
+                    .as_deref()
+                    .and_then(|path| fs::symlink_metadata(path).ok())
+                    .is_some_and(|meta| is_old_enough_for_temp_cleanup(&meta))
+        }
+    };
+    if accepted {
+        Ok(())
+    } else {
+        Err("item no longer matches what its scan would offer; rescan and review again".into())
+    }
 }

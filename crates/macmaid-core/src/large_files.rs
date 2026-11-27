@@ -7,7 +7,9 @@ use walkdir::WalkDir;
 
 use crate::cancellation::CancellationToken;
 use crate::config::Config;
-use crate::scan_utils::{is_excluded_directory, is_excluded_file, safe_user_scan_roots};
+use crate::scan_utils::{
+    is_excluded_directory, is_excluded_file, is_icloud_dataless, safe_user_scan_roots,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,13 +67,15 @@ impl LargeOldFileScanner {
                 if meta.file_type().is_symlink()
                     || !meta.is_file()
                     || meta.uid() != uid
+                    || is_icloud_dataless(&meta)
                     || is_excluded_file(entry.path())
                     || meta.len() < min_size
                     || protection_rules.protects_checked(entry.path())
                 {
                     continue;
                 }
-                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                // An unknown modification time must never make a file look old.
+                let mtime = meta.modified().unwrap_or_else(|_| SystemTime::now());
                 if cutoff.is_some_and(|cut| mtime > cut) {
                     continue;
                 }

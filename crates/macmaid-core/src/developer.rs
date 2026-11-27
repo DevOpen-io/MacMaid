@@ -49,7 +49,7 @@ impl DeveloperStorageCenter {
                 name: "Xcode iOS DeviceSupport".into(),
                 path: Some(device_support.to_string_lossy().to_string()),
                 bytes,
-                description: "Symbols for previously connected iOS test devices".into(),
+                description: "Symbols for previously connected iOS devices; needed to symbolicate their crash logs and re-copied when a device reconnects".into(),
                 cleanable: true,
                 action_type: "delete_children".into(),
             });
@@ -150,14 +150,31 @@ impl DeveloperStorageCenter {
             });
         }
 
-        let poetry = home.join("Library/Caches/pypoetry");
-        if poetry.exists() {
-            let bytes = size_of(&poetry, cancellation);
+        // Poetry keeps project virtual environments in `pypoetry/virtualenvs`. Those hold installed
+        // packages and are not a cache, so only the package cache and the wheel artifacts are
+        // offered; the environments are never part of a cleanable section.
+        let poetry_cache = home.join("Library/Caches/pypoetry/cache");
+        if poetry_cache.exists() {
+            let bytes = size_of(&poetry_cache, cancellation);
             sections.push(DeveloperSection {
                 name: "Poetry Cache".into(),
-                path: Some(poetry.to_string_lossy().to_string()),
+                path: Some(poetry_cache.to_string_lossy().to_string()),
                 bytes,
-                description: "Poetry virtual environment and wheel cache".into(),
+                description: "Poetry package metadata cache; virtual environments are kept".into(),
+                cleanable: true,
+                action_type: "delete_children".into(),
+            });
+        }
+
+        let poetry_artifacts = home.join("Library/Caches/pypoetry/artifacts");
+        if poetry_artifacts.exists() {
+            let bytes = size_of(&poetry_artifacts, cancellation);
+            sections.push(DeveloperSection {
+                name: "Poetry Artifacts".into(),
+                path: Some(poetry_artifacts.to_string_lossy().to_string()),
+                bytes,
+                description: "Downloaded Poetry wheels and sdists; virtual environments are kept"
+                    .into(),
                 cleanable: true,
                 action_type: "delete_children".into(),
             });
@@ -207,6 +224,33 @@ impl DeveloperStorageCenter {
 
         sections.sort_by_key(|a| std::cmp::Reverse(a.bytes));
         sections
+    }
+
+    /// Every path a cleanable developer section may point at, without measuring anything.
+    ///
+    /// Smart Clean revalidates a developer item against this list at execution, so a forged or
+    /// stale item cannot turn another allowed root (for example `~/.m2/repository`) into a
+    /// recursive cleanup target. A test keeps this list in step with [`Self::scan_storage`].
+    pub fn cleanable_section_paths() -> Vec<PathBuf> {
+        let Some(home) = dirs_home() else {
+            return Vec::new();
+        };
+        [
+            "Library/Developer/Xcode/DerivedData",
+            "Library/Developer/Xcode/iOS DeviceSupport",
+            "Library/Developer/CoreSimulator/Caches",
+            ".cargo/registry/cache",
+            ".cargo/git/db",
+            ".npm",
+            ".bun/install/cache",
+            "Library/Caches/pip",
+            "Library/Caches/pypoetry/cache",
+            "Library/Caches/pypoetry/artifacts",
+            ".gradle/caches",
+        ]
+        .iter()
+        .map(|relative| home.join(relative))
+        .collect()
     }
 
     pub fn validate_developer_path(raw: &Path) -> Result<PathBuf, crate::safety::PathSafetyError> {

@@ -58,6 +58,7 @@ impl Cleaner {
             return Err("MacMaid must run as your normal user, never with sudo/root".into());
         }
 
+        reject_trash_emptying_with_trash_moves(items)?;
         self.logger.ensure_audit_safe().map_err(|e| e.to_string())?;
 
         let operation_id = Uuid::new_v4().to_string();
@@ -263,6 +264,9 @@ impl Cleaner {
                     .executable
                     .as_ref()
                     .ok_or("missing executable")?;
+                // The cleaner is an execution boundary of its own: whatever route reaches it, the
+                // only command it runs is `brew cleanup` from a standard Homebrew prefix.
+                crate::scanner::validate_brew_cleanup_command(exec, &item.action.arguments)?;
                 if let Some(path) = &item.path {
                     self.config
                         .require_unprotected(path)
@@ -338,6 +342,14 @@ impl Cleaner {
             .safety
             .validate_deletion_path(raw)
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+        // Emptying the Trash wholesale would also delete items moved there after the review.
+        // The Trash is emptied only through one reviewed item per entry.
+        if dirs_home().is_some_and(|home| root == home.join(".Trash")) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the Trash is emptied only through reviewed per-item deletions",
+            ));
+        }
         self.require_owned_directory(&root, "cleanup root", true)?;
         self.config
             .require_unprotected(&root)
@@ -531,6 +543,27 @@ impl Cleaner {
 
         Ok(())
     }
+}
+
+/// Refuse one batch that both moves items to the Trash and deletes items in the Trash.
+///
+/// Running them together would destroy, seconds later, an item the review presented as
+/// recoverable, together with anything else moved to the Trash before. Emptying the Trash must be
+/// reviewed and run on its own.
+pub fn reject_trash_emptying_with_trash_moves(items: &[CleanupItem]) -> Result<(), String> {
+    let moves_to_trash = items
+        .iter()
+        .any(|item| item.action.kind == ActionType::MoveToTrash);
+    let deletes_from_trash = items.iter().any(|item| {
+        item.category == CleanupCategory::Trash && item.action.kind != ActionType::MoveToTrash
+    });
+    if moves_to_trash && deletes_from_trash {
+        return Err(
+            "Emptying the Trash must be reviewed on its own; it cannot run in the same operation that moves items to the Trash"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 pub fn require_normal_user() -> Result<(), String> {

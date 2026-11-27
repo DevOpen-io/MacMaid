@@ -132,6 +132,9 @@ pub fn check_update_status() -> UpdateStatus {
         "/usr/bin/curl",
         &[
             "-s",
+            "-f",
+            "--proto",
+            "=https",
             "-m",
             "10",
             "https://api.github.com/repos/DevOpen-io/MacMaid/releases/latest",
@@ -154,11 +157,7 @@ pub fn check_update_status() -> UpdateStatus {
                     installed_version: current_version,
                     latest_version: Some(latest_ver),
                     update_command: None,
-                    update_url: val
-                        .get("html_url")
-                        .and_then(|u| u.as_str())
-                        .unwrap_or(MACMAID_RELEASES_URL)
-                        .to_string(),
+                    update_url: trusted_release_url(val.get("html_url").and_then(|u| u.as_str())),
                     reason: None,
                 };
             }
@@ -194,4 +193,27 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
     let l_parts = parse(latest);
     let c_parts = parse(current);
     l_parts > c_parts
+}
+
+/// The release page to open: the API's `html_url` only when it is a MacMaid release page on
+/// github.com over HTTPS, otherwise the fixed releases page. A tampered or proxied response can
+/// therefore never make the app open a local file, an application or another URL scheme.
+pub fn trusted_release_url(candidate: Option<&str>) -> String {
+    match candidate {
+        Some(url) if is_trusted_release_url(url) => url.to_string(),
+        _ => MACMAID_RELEASES_URL.to_string(),
+    }
+}
+
+/// Whether `url` is a MacMaid release page on github.com reached over HTTPS.
+pub fn is_trusted_release_url(url: &str) -> bool {
+    const PREFIX: &str = "https://github.com/DevOpen-io/MacMaid/releases";
+    let Some(rest) = url.strip_prefix(PREFIX) else {
+        return false;
+    };
+    (rest.is_empty() || rest.starts_with('/'))
+        && !rest.contains("..")
+        && url
+            .chars()
+            .all(|character| character.is_ascii_graphic() && character != '\\')
 }

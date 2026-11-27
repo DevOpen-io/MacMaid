@@ -33,7 +33,7 @@ const ARTIFACT_NAMES: &[(&str, &str)] = &[
 ];
 
 const NODE_MARKERS: &[&str] = &["package.json"];
-const TARGET_MARKERS: &[&str] = &["Cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts"];
+const TARGET_MARKERS: &[&str] = &["Cargo.toml", "pom.xml"];
 const VENV_MARKERS: &[&str] = &[
     "pyproject.toml",
     "requirements.txt",
@@ -41,19 +41,41 @@ const VENV_MARKERS: &[&str] = &[
     "setup.cfg",
     "Pipfile",
 ];
-const BUILD_DIST_MARKERS: &[&str] = &[
-    "package.json",
-    "pyproject.toml",
-    "setup.py",
-    "Cargo.toml",
-    "pom.xml",
-    "build.gradle",
-    "build.gradle.kts",
-    "CMakeLists.txt",
-    "pubspec.yaml",
-    "Makefile",
-    "Package.swift",
+
+/// `build/` is a common name for hand-written folders (Electron resources, webpack configs, CI
+/// scripts), so a project marker beside it is not enough. A `build/` folder is offered only when it
+/// also carries the fingerprint the owning build tool writes into it.
+const BUILD_FINGERPRINTS: &[(&[&str], &[&str])] = &[
+    // Gradle and the Android Gradle plugin
+    (
+        &[
+            "build.gradle",
+            "build.gradle.kts",
+            "settings.gradle",
+            "settings.gradle.kts",
+        ],
+        &[
+            "tmp",
+            "intermediates",
+            "classes",
+            "generated",
+            "kotlin",
+            "outputs",
+        ],
+    ),
+    // CMake out-of-source build directory
+    (&["CMakeLists.txt"], &["CMakeCache.txt", "CMakeFiles"]),
+    // setuptools
+    (
+        &["setup.py", "pyproject.toml", "setup.cfg"],
+        &["lib", "bdist.macosx-universal2"],
+    ),
+    // Flutter
+    (&["pubspec.yaml"], &["flutter_assets", ".last_build_id"]),
 ];
+
+/// File suffixes a Python `dist/` folder holds when it only contains built distributions.
+const PYTHON_DIST_SUFFIXES: &[&str] = &[".whl", ".tar.gz", ".zip", ".egg"];
 
 /// Directory levels below a scan root that discovery visits. Generated artifact directories are
 /// pruned instead of walked, so this only bounds ordinary project nesting; an artifact nested
@@ -304,7 +326,8 @@ impl ProjectPurgeManager {
             "node_modules" | ".next" | ".nuxt" => has_marker_file(parent, NODE_MARKERS),
             "target" => has_marker_file(parent, TARGET_MARKERS),
             ".venv" | "venv" => has_marker_file(parent, VENV_MARKERS),
-            "build" | "dist" => has_marker_file(parent, BUILD_DIST_MARKERS),
+            "build" => build_is_generated(parent, artifact_path, &has_marker_file),
+            "dist" => dist_is_generated(parent, artifact_path, &home, &has_marker_file),
             "__pycache__" => {
                 if has_marker_file(parent, VENV_MARKERS) {
                     true
@@ -407,4 +430,96 @@ impl ProjectPurgeManager {
         cleaner.move_reviewed_item_to_trash(&path, Self::validate_project_artifact, Some(bytes))?;
         Ok(bytes)
     }
+}
+
+/// A `build/` folder beside a build-tool marker that also contains that tool's own output.
+fn build_is_generated(
+    parent: &Path,
+    artifact: &Path,
+    has_marker_file: &dyn Fn(&Path, &[&str]) -> bool,
+) -> bool {
+    BUILD_FINGERPRINTS.iter().any(|(markers, fingerprints)| {
+        has_marker_file(parent, markers)
+            && fingerprints
+                .iter()
+                .any(|name| std::fs::symlink_metadata(artifact.join(name)).is_ok())
+    })
+}
+
+/// A `dist/` folder that is provably build output.
+///
+/// For Python projects it must hold only built distributions. For JavaScript projects it must be
+/// ignored by a `.gitignore` of the project (a committed `dist/`, as GitHub Actions ship, is
+/// source). Anything else is not offered.
+fn dist_is_generated(
+    parent: &Path,
+    artifact: &Path,
+    home: &Path,
+    has_marker_file: &dyn Fn(&Path, &[&str]) -> bool,
+) -> bool {
+    if has_marker_file(parent, &["setup.py", "pyproject.toml", "setup.cfg"]) {
+        let Ok(entries) = std::fs::read_dir(artifact) else {
+            return false;
+        };
+        let mut any = false;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if name == ".ds_store" {
+                continue;
+            }
+            let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+            if !is_file
+                || !PYTHON_DIST_SUFFIXES
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+            {
+                return false;
+            }
+            any = true;
+        }
+        return any;
+    }
+    if has_marker_file(parent, &["package.json"]) {
+        return gitignore_ignores_dir(parent, "dist", home);
+    }
+    false
+}
+
+/// Whether a `.gitignore` in `project` or in one of its ancestors up to the repository root
+/// ignores the directory `name` directly below `project`.
+///
+/// Only plain patterns are understood (`dist`, `dist/`, `/dist`, `/dist/`); a later `!` negation
+/// of the same name wins. Anything the parser does not understand leaves the folder offered as
+/// "not ignored", which keeps it out of the purge list.
+fn gitignore_ignores_dir(project: &Path, name: &str, home: &Path) -> bool {
+    let mut dir = Some(project);
+    while let Some(current) = dir {
+        if current == home || !current.starts_with(home) {
+            break;
+        }
+        let anchored = current == project;
+        if let Ok(text) = std::fs::read_to_string(current.join(".gitignore")) {
+            let mut ignored = None;
+            for line in text.lines() {
+                let line = line.trim();
+                let (negated, pattern) = match line.strip_prefix('!') {
+                    Some(rest) => (true, rest),
+                    None => (false, line),
+                };
+                let pattern = pattern.trim_end_matches('/');
+                let matches = pattern == name || (anchored && pattern == format!("/{name}"));
+                if matches {
+                    ignored = Some(!negated);
+                }
+            }
+            if let Some(result) = ignored {
+                return result;
+            }
+        }
+        if std::fs::symlink_metadata(current.join(".git")).is_ok() {
+            break;
+        }
+        dir = current.parent();
+    }
+    false
 }

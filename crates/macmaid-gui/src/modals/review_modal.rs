@@ -4,9 +4,15 @@ use crate::views::widgets::{action_button, badge_pill, trailing_label};
 use eframe::egui::{self, Color32, RichText, Stroke};
 use macmaid_core::i18n::{translate, Language};
 use macmaid_core::operations::StagedOperation;
-use macmaid_core::review::{ReviewPlan, DEFAULT_MAX_TOKEN_AGE_SECS};
+use macmaid_core::review::{
+    RecoverySummary, Reversibility, ReviewPlan, DEFAULT_MAX_TOKEN_AGE_SECS, OPT_IN_USER_DATA,
+};
 use macmaid_core::system::human_bytes;
 use std::time::{Duration, Instant};
+
+/// The confirm button stays disabled this long after a review opens, so a double click on the
+/// button that opened the review can never land on "Authorize & Execute".
+pub const CONFIRM_ARM_DELAY: Duration = Duration::from_millis(1000);
 
 #[derive(Default)]
 pub struct ReviewModalState {
@@ -45,6 +51,12 @@ pub fn render_review_modal(
     };
     if state.staged_at.is_some() && !expired {
         ctx.request_repaint_after(Duration::from_millis(500));
+    }
+    let armed = state
+        .staged_at
+        .is_none_or(|staged_at| staged_at.elapsed() >= CONFIRM_ARM_DELAY);
+    if !armed {
+        ctx.request_repaint_after(Duration::from_millis(100));
     }
 
     let modal_width = (ctx.screen_rect().width() - 48.0).clamp(420.0, 680.0);
@@ -120,18 +132,26 @@ pub fn render_review_modal(
             .wrap(),
         );
 
+        if !plan.impact.is_empty() {
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(t(&plan.impact))
+                        .size(11.5)
+                        .strong()
+                        .color(theme.text_primary()),
+                )
+                .wrap(),
+            );
+        }
+
         ui.add_space(10.0);
         // 3-column CCleaner-style summary breakdown strip: Targets / Reclaim / Recovery Mode.
         let recovery_mode = plan_recovery_label(plan, language);
-        let recovery_tint = if plan.scope == "memory"
-            || plan
-                .items
-                .iter()
-                .any(|item| item.action.contains("Permanent"))
-        {
-            theme.warning()
-        } else {
-            theme.success()
+        let recovery_tint = match plan.recovery_summary() {
+            RecoverySummary::AllRecoverable if plan.scope != "memory" => theme.success(),
+            RecoverySummary::Mixed { .. } | RecoverySummary::AllRecoverable => theme.warning(),
+            RecoverySummary::AllPermanent => theme.danger(),
         };
         ui.columns(3, |cols| {
             summary_tile(
@@ -152,7 +172,7 @@ pub fn render_review_modal(
                 &mut cols[2],
                 theme,
                 t("Recovery Mode"),
-                recovery_mode,
+                &recovery_mode,
                 recovery_tint,
             );
         });
@@ -202,10 +222,20 @@ pub fn render_review_modal(
                                                 &human_bytes(item.estimated_bytes),
                                             );
                                         }
+                                        let (action_fill, action_fg) = match item.reversibility
+                                        {
+                                            Reversibility::Recoverable => {
+                                                (theme.surface_subtle(), theme.text_secondary())
+                                            }
+                                            Reversibility::Permanent => (
+                                                theme.danger().gamma_multiply(0.18),
+                                                theme.danger(),
+                                            ),
+                                        };
                                         badge_pill(
                                             ui,
-                                            theme.surface_subtle(),
-                                            theme.text_secondary(),
+                                            action_fill,
+                                            action_fg,
                                             localized_action(&item.action, language),
                                         );
                                         ui.with_layout(
@@ -236,6 +266,8 @@ pub fn render_review_modal(
                             });
 
                             ui.add_space(3.0);
+                            // The whole target is shown, wrapped, so the user re-reads exactly
+                            // what will be changed instead of a shortened path.
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&item.target)
@@ -243,9 +275,18 @@ pub fn render_review_modal(
                                         .size(10.5)
                                         .color(theme.text_secondary()),
                                 )
-                                .truncate(),
-                            )
-                            .on_hover_text(&item.target);
+                                .wrap(),
+                            );
+                            if !item.reason.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(t(&item.reason))
+                                            .size(10.5)
+                                            .color(theme.text_secondary()),
+                                    )
+                                    .wrap(),
+                                );
+                            }
 
                             if let Some(app_name) = &item.requires_app_closed {
                                 ui.add_space(4.0);
@@ -275,9 +316,14 @@ pub fn render_review_modal(
                 .corner_radius(theme.corner_radius_sm())
                 .inner_margin(10.0)
                 .show(ui, |ui| {
+                    let opt_in_label = if plan.opt_in_label.is_empty() {
+                        OPT_IN_USER_DATA
+                    } else {
+                        plan.opt_in_label.as_str()
+                    };
                     ui.checkbox(
                         &mut state.allow_extra_opt_in,
-                        RichText::new(t("I explicitly authorize deletion of the selected user data and preferences."))
+                        RichText::new(t(opt_in_label))
                             .color(theme.danger())
                             .strong()
                             .size(11.5),
@@ -303,7 +349,14 @@ pub fn render_review_modal(
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(8.0);
-        let enter_pressed = ctx.input(|input| input.key_pressed(egui::Key::Enter));
+        // Neither Enter nor Space may ever activate the destructive button, even if it somehow
+        // holds keyboard focus.
+        let keyboard_activation = ctx.input(|input| {
+            input.key_pressed(egui::Key::Enter)
+                || input.key_pressed(egui::Key::Space)
+                || input.key_down(egui::Key::Enter)
+                || input.key_down(egui::Key::Space)
+        });
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(!state.is_executing, egui::Button::new(t("Cancel")))
@@ -318,8 +371,9 @@ pub fn render_review_modal(
                     trailing_label(ui, RichText::new(t("Loading...")));
                     return;
                 }
-                let can_confirm =
-                    !expired && (!plan.requires_extra_opt_in || state.allow_extra_opt_in);
+                let can_confirm = armed
+                    && !expired
+                    && (!plan.requires_extra_opt_in || state.allow_extra_opt_in);
                 let confirm = action_button(
                     theme,
                     t("Authorize & Execute"),
@@ -330,7 +384,7 @@ pub fn render_review_modal(
                 if confirm_resp.has_focus() {
                     confirm_resp.surrender_focus();
                 }
-                if confirm_resp.clicked() && !enter_pressed {
+                if confirm_resp.clicked() && !keyboard_activation {
                     action = ModalAction::Confirm {
                         allow_extra: state.allow_extra_opt_in,
                     };
@@ -374,18 +428,21 @@ fn summary_tile(
         });
 }
 
-fn plan_recovery_label(plan: &ReviewPlan, language: Language) -> &'static str {
+/// The recovery wording comes from every item's typed reversibility. A plan in which only some
+/// items can be restored is never called reversible.
+pub fn plan_recovery_label(plan: &ReviewPlan, language: Language) -> String {
     if plan.scope == "memory" {
-        return translate("Process Signal", language);
+        return translate("Process Signal", language).to_string();
     }
-    if plan
-        .items
-        .iter()
-        .any(|item| item.action == "Move to Trash (recoverable)")
-    {
-        return translate("Reversible via Trash", language);
+    match plan.recovery_summary() {
+        RecoverySummary::AllRecoverable => translate("Reversible via Trash", language).to_string(),
+        RecoverySummary::Mixed { permanent } => format!(
+            "{} · {permanent} {}",
+            translate("Mixed", language),
+            translate("permanent", language)
+        ),
+        RecoverySummary::AllPermanent => translate("Permanent Action", language).to_string(),
     }
-    translate("Permanent Action", language)
 }
 
 pub fn localized_operation_title(plan: &ReviewPlan, language: Language) -> String {
@@ -409,6 +466,7 @@ pub fn localized_operation_title(plan: &ReviewPlan, language: Language) -> Strin
         "memory" => t("Memory & CPU").to_string(),
         "snapshots" => t("Time Machine APFS Local Snapshots").to_string(),
         "browser" => t("Browser Privacy").to_string(),
+        "restore" => t("Restore from Trash").to_string(),
         _ => plan.title.clone(),
     }
 }
@@ -441,6 +499,8 @@ fn localized_action(action: &str, language: Language) -> &str {
         "tmutil thinlocalsnapshots" => "tmutil thinlocalsnapshots",
         "Send SIGTERM" => translate("Send SIGTERM", language),
         "Send SIGKILL" => translate("Send SIGKILL", language),
-        _ => translate("Clean", language),
+        "Restore from Trash" => translate("Restore from Trash", language),
+        // An action without a catalog entry is shown as written, never relabelled as harmless.
+        other => translate(other, language),
     }
 }

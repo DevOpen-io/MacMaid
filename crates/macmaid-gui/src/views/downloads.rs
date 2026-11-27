@@ -147,7 +147,7 @@ pub fn render_smart_downloads_view(
         ),
         (
             DownloadTab::Duplicates,
-            t("Duplicates (file (1).ext)"),
+            t("Verified copies (same name and content)"),
             &report.duplicates,
             theme.purple(),
         ),
@@ -218,10 +218,11 @@ pub fn render_smart_downloads_view(
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         if ui.button(t("Select Safe Cleanable")).clicked() {
+            // Only old installer images are pre-selected. Partial downloads and copies are the
+            // user's call and are ticked by hand.
             state.selected_paths = report
                 .installers
                 .iter()
-                .chain(report.incomplete.iter())
                 .map(|item| item.path.clone())
                 .collect();
         }

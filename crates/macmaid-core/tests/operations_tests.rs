@@ -54,10 +54,8 @@ fn duplicate_cleanup_refuses_to_remove_every_copy() {
             PathBuf::from("/Users/test/Downloads/a.txt"),
         ],
     );
-    assert!(
-        result.is_err(),
-        "all copies of a duplicate group must never be selectable"
-    );
+    let error = result.expect_err("all copies of a duplicate group must never be selectable");
+    assert!(error.contains("At least one copy"), "{error}");
 }
 
 #[test]
@@ -74,7 +72,11 @@ fn duplicate_cleanup_rejects_paths_outside_the_reviewed_groups() {
         &[group],
         vec![PathBuf::from("/Users/test/Pictures/not-in-group.txt")],
     );
-    assert!(result.is_err());
+    let error = result.expect_err("a path outside every reviewed group must be refused");
+    assert!(
+        error.contains("not part of a reviewed duplicate group"),
+        "{error}"
+    );
 }
 
 #[test]

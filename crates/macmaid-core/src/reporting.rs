@@ -94,6 +94,10 @@ pub struct OperationRecord {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trash_path: Option<String>,
+    /// `device:inode` of the item right after it was moved to the Trash. A restore compares it so
+    /// that a different item that later took the same Trash name is never restored in its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trash_identity: Option<String>,
     pub processed_estimated_bytes: u64,
     pub estimated_reclaimed_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -201,6 +205,7 @@ impl AuditLogger {
             status: status.to_string(),
             error: error.map(String::from),
             trash_path: trash_path.map(|p| p.to_string_lossy().to_string()),
+            trash_identity: trash_path.and_then(trash_identity_of),
             processed_estimated_bytes,
             estimated_reclaimed_bytes,
             reclaim_status: reclaim_status.map(String::from),
@@ -234,6 +239,7 @@ impl AuditLogger {
             status: "success".into(),
             error: None,
             trash_path: Some(trash_path.to_string_lossy().to_string()),
+            trash_identity: None,
             processed_estimated_bytes: 0,
             estimated_reclaimed_bytes: 0,
             reclaim_status: Some("restored".into()),
@@ -268,6 +274,7 @@ impl AuditLogger {
             },
             error: None,
             trash_path: None,
+            trash_identity: None,
             processed_estimated_bytes: result.processed_estimated_bytes,
             estimated_reclaimed_bytes: result.freed,
             reclaim_status: None,
@@ -318,4 +325,12 @@ impl AuditLogger {
         }
         records
     }
+}
+
+/// `device:inode` of a path without following a final symbolic link.
+pub fn trash_identity_of(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .ok()
+        .map(|meta| format!("{}:{}", meta.dev(), meta.ino()))
 }

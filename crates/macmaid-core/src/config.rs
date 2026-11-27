@@ -218,7 +218,7 @@ impl Config {
                 let path = entry.path();
                 if internal
                     .iter()
-                    .any(|protected| path == *protected || path.starts_with(protected))
+                    .any(|protected| crate::safety::starts_with_ignoring_case(&path, protected))
                     || rules.protects(&path)
                 {
                     return Err(PathSafetyError::ProtectedPath(path));
@@ -247,7 +247,7 @@ impl Config {
     fn is_internal_protected(path: &Path) -> bool {
         Self::internal_protected_roots()
             .iter()
-            .any(|root| path == root || path.starts_with(root))
+            .any(|root| crate::safety::starts_with_ignoring_case(path, root))
     }
 
     pub fn require_unprotected(&self, path: &Path) -> Result<(), PathSafetyError> {
@@ -275,7 +275,7 @@ impl Config {
 
     pub fn add_rule(&self, rule: &str) -> io::Result<()> {
         self.ensure_config_dir()?;
-        let trimmed = validate_whitelist_rule(rule)?;
+        let trimmed = validate_new_whitelist_rule(rule)?;
         let mut rules = self
             .patterns(false)
             .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error.to_string()))?;
@@ -320,10 +320,8 @@ impl ProtectionRules {
     }
 
     fn protects(&self, path: &Path) -> bool {
-        let path_text = path.to_string_lossy();
-        self.rules
-            .iter()
-            .any(|rule| rule.matches(path, path_text.as_ref()))
+        let path_text = canonical_protection_text(&path.to_string_lossy());
+        self.rules.iter().any(|rule| rule.matches(&path_text))
     }
 
     pub fn protects_checked(&self, path: &Path) -> bool {
@@ -341,22 +339,57 @@ struct ProtectionRule {
 
 impl ProtectionRule {
     fn new(raw: &str) -> Self {
-        let expanded = expand_whitelist_rule(raw);
+        let expanded = canonical_protection_text(&expand_whitelist_rule(raw));
         Self {
             path: PathBuf::from(&expanded),
             pattern: Pattern::new(&expanded).ok(),
         }
     }
 
-    fn matches(&self, path: &Path, path_text: &str) -> bool {
+    /// `path_text` must already be in [`canonical_protection_text`] form.
+    fn matches(&self, path_text: &str) -> bool {
+        let path = Path::new(path_text);
         path == self.path
             || path.starts_with(&self.path)
             || self.path.starts_with(path)
-            || self
-                .pattern
-                .as_ref()
-                .is_some_and(|pattern| pattern.matches(path_text))
+            || self.pattern.as_ref().is_some_and(|pattern| {
+                pattern.matches_with(
+                    path_text,
+                    glob::MatchOptions {
+                        case_sensitive: false,
+                        require_literal_separator: false,
+                        require_literal_leading_dot: false,
+                    },
+                )
+            })
     }
+}
+
+/// The spelling a protection rule and a candidate path are compared in.
+///
+/// Protection must hold however a location is written, so both sides are folded the same way:
+/// letter case is ignored (APFS is case-insensitive), the `/tmp`, `/var` and `/etc` aliases are
+/// resolved to their `/private` targets, and the `/System/Volumes/Data` firmlink prefix is
+/// dropped. Unicode normalization is not applied; a rule should be typed as the name appears.
+/// This folding only ever widens what a rule protects; it is never used to admit a path.
+fn canonical_protection_text(raw: &str) -> String {
+    let mut text = raw.to_lowercase();
+    if let Some(rest) = text.strip_prefix("/system/volumes/data") {
+        if rest.is_empty() || rest.starts_with('/') {
+            text = if rest.is_empty() {
+                "/".into()
+            } else {
+                rest.to_string()
+            };
+        }
+    }
+    for alias in ["/tmp", "/var", "/etc"] {
+        if text == alias || text.starts_with(&format!("{alias}/")) {
+            text = format!("/private{text}");
+            break;
+        }
+    }
+    text
 }
 
 fn expand_whitelist_rule(rule: &str) -> String {
@@ -387,6 +420,28 @@ fn validate_whitelist_rule(raw: &str) -> io::Result<String> {
         ));
     }
     Ok(rule.to_string())
+}
+
+/// Stricter check for a rule the user is adding now.
+///
+/// A relative rule or a broken glob would be saved but could never protect anything, which is
+/// worse than refusing it: the user would believe the data is protected. Rules already on disk
+/// are only checked by [`validate_whitelist_rule`], so an old rule never blocks editing the list.
+fn validate_new_whitelist_rule(raw: &str) -> io::Result<String> {
+    let rule = validate_whitelist_rule(raw)?;
+    if !(rule.starts_with('/') || rule == "~" || rule.starts_with("~/")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "whitelist rule must be an absolute path or start with ~/",
+        ));
+    }
+    if Pattern::new(&rule).is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "whitelist rule is not a valid pattern",
+        ));
+    }
+    Ok(rule)
 }
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {

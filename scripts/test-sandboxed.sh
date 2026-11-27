@@ -4,7 +4,7 @@
 #
 #   ./scripts/test-sandboxed.sh            # compile offline, then run every test executable
 #   ./scripts/test-sandboxed.sh --keep     # keep the disposable fixture for inspection
-#   ./scripts/test-sandboxed.sh --self-check --keep
+#   ./scripts/test-sandboxed.sh --skip-self-check   # skip the enforcement probes (not recommended)
 #   ./scripts/test-sandboxed.sh -- --nocapture
 #
 # What the harness does:
@@ -15,8 +15,10 @@
 #   2. Discovers the test executables from cargo's JSON artifact messages, so a stale binary in
 #      `target/debug/deps` is never executed by accident.
 #   3. Runs each executable under `sandbox-exec` with `HOME` and `TMPDIR` pointing at a fresh
-#      disposable fixture below `build/test-sandbox/`. The sandbox denies all network access and
-#      all writes outside that fixture (plus `/dev/null` and `/dev/tty`).
+#      disposable fixture below `build/test-sandbox/`. The sandbox denies all network access, all
+#      writes outside that fixture (plus `/dev/null` and `/dev/tty`) and every signal to a process
+#      outside the sandbox, so a process-control test can only signal the children it started.
+#      Before anything runs, a self-check proves each of these boundaries is enforced.
 #   4. Always runs `cargo test --workspace --doc` inside the same sandbox, with the doctest build
 #      directory below the fixture. Doctests execute through rustdoc, so they need their own
 #      sandboxed build; a doctest failure fails the harness like any other target.
@@ -41,7 +43,7 @@ usage() {
 }
 
 keep_fixture=0
-self_check=0
+self_check=1
 test_args=()
 
 while (($# > 0)); do
@@ -51,7 +53,12 @@ while (($# > 0)); do
             shift
             ;;
         --self-check)
+            # Kept for compatibility: the self-check now always runs.
             self_check=1
+            shift
+            ;;
+        --skip-self-check)
+            self_check=0
             shift
             ;;
         --help | -h)
@@ -135,6 +142,8 @@ cat >"$profile_path" <<EOF
 (version 1)
 (allow default)
 (deny network*)
+(deny signal)
+(allow signal (target same-sandbox))
 (deny file-write*)
 (allow file-write*
     (subpath "$fixture")
@@ -197,6 +206,22 @@ run_self_check() {
         status=1
     else
         echo "  ok: writes outside the fixture are rejected"
+    fi
+    local outside_pid
+    /bin/sleep 30 &
+    outside_pid=$!
+    if sandboxed /bin/kill -0 "$outside_pid" >/dev/null 2>&1; then
+        echo "  failed: the sandbox may signal a process outside it" >&2
+        status=1
+    else
+        echo "  ok: signals to processes outside the sandbox are denied"
+    fi
+    kill "$outside_pid" 2>/dev/null || true
+    if sandboxed /bin/sh -c '/bin/sleep 20 & child=$!; kill "$child"' >/dev/null 2>&1; then
+        echo "  ok: a sandboxed test can still stop the child it started"
+    else
+        echo "  failed: a sandboxed process could not stop its own child" >&2
+        status=1
     fi
     local probe_status=0
     run_network_probe || probe_status=$?

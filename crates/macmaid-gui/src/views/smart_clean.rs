@@ -256,7 +256,14 @@ pub fn render_smart_clean_view(
                     .collect();
             }
             if ui.button(t("Select All Items")).clicked() {
-                state.selected_ids = state.items.iter().map(|item| item.id.clone()).collect();
+                // Emptying the Trash is permanent and must be reviewed on its own, so "all"
+                // never includes it; it can still be ticked by hand.
+                state.selected_ids = state
+                    .items
+                    .iter()
+                    .filter(|item| item.category != CleanupCategory::Trash)
+                    .map(|item| item.id.clone())
+                    .collect();
             }
             if ui.button(t("Deselect All")).clicked() {
                 state.selected_ids.clear();

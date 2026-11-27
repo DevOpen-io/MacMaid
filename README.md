@@ -79,10 +79,13 @@ xattr -dr com.apple.quarantine ~/Applications/MacMaid.app
 
 ## What it does
 
-- **Smart Clean** — reviews disposable caches, logs, diagnostics, old installers and rebuildable developer data.
+- **Smart Clean** — reviews disposable caches, logs, diagnostics, old installers and rebuildable developer data. The generic `~/Library/Caches` sweep skips caches that hold real state (JetBrains local history, Poetry virtual environments, Deno storage) and caches that have their own reviewed route (browsers, pip). Every item is checked again against its scanner's rule at execution, and the only manager command it runs is `brew cleanup` from a standard Homebrew prefix. Emptying the Trash is its own review: each Trash entry is listed by name, only those entries are deleted, and it can never share an operation with moves to the Trash. `/private/tmp` items younger than three days are not offered.
 - **App Uninstaller** — lists installed applications with their bundle identifiers, sizes and the exact bundle-ID-derived components they leave behind. Automated removal is unavailable because MacMaid cannot prove which package manager owns a bundle, so the view is read-only and never runs a manager command or Trash fallback.
 - **Project Purge** — searches the whole home folder for known build/dependency directories and
-  reports one only when a valid project marker sits beside it and it occupies space. Library,
+  reports one only when a valid project marker sits beside it and it occupies space. `target/` needs
+  `Cargo.toml` or `pom.xml`; `build/` also needs the owning tool's own output inside it (Gradle,
+  CMake, setuptools or Flutter); `dist/` must hold only built Python distributions or be ignored by
+  the project's `.gitignore`. Hand-written `build/` and committed `dist/` folders are never offered. Library,
   Trash, hidden folders, version-control metadata, app/photo bundles and generated artifact
   directories are pruned, so artifact contents are never searched for nested projects. macOS
   controls folder access: it may ask for Desktop or Documents access, and a folder it refuses to
@@ -91,13 +94,13 @@ xattr -dr com.apple.quarantine ~/Applications/MacMaid.app
 - **Developer Storage** — shows Xcode, Cargo, Node.js, Python, Gradle, Bun and related caches. Generated caches are revalidated against the owning tool before cleanup.
 - **Memory & CPU** — displays process RSS, CPU and sustained growth. Graceful stop sends SIGTERM only; force stop is a separate, explicitly authorized SIGKILL.
 - **Storage Treemap** — interactive squarified treemap that shows one folder level at a time, progressively. The immediate listing is published from metadata before any subfolder is opened: files already have their allocated bytes and folders start as pending, so the canvas is usable and navigation never waits for a walk. A background worker then measures each folder's recursive allocated bytes without building the descendant tree and publishes changed rows as they finish. Completed rows rank largest first; partial, pending and unavailable folders stay visibly distinct and remain reachable through a compact list below the canvas, which is also the route to zero-byte entries and the aggregated tail. One inode set covers each displayed folder: immediate files are accounted first, then subfolders in name order, so a shared hard link is counted once and a tile is that folder's share of the listing — opening a folder changes that accounting scope, and the number is allocated space, not a guarantee of reclaimable space. While measurement is incomplete the header is a subtotal; a folder whose descendants could not all be read is partial, and one that could not be opened is not measured instead of zero. Navigation cancels a stale walk and starts at most one replacement, and stale generation, epoch or path updates can neither repaint nor re-cache. Walking back through the breadcrumbs reuses the directories this session already finished measuring; only a finished listing is retained, Scan Current, Scan Home and Cmd+R always walk the disk again. When Trash or Project Purge removals complete cleanly with zero failures or skips, matching cached and visible listings are updated in place (removing deleted entries, subtracting exact child/ancestor byte deltas, adding moved bytes to `~/.Trash`, and evicting deleted subtrees or `~/.Trash` contents) so the treemap redraws without re-walking the directory tree from scratch; failed, partial, or unverified operations, restores, and in-flight walks fail closed by invalidating the cache. The listings are held in memory only and are never written to disk, and entries keep their exact native path for traversal and actions. Moving an item to Trash goes through the same review authorization, and execution revalidates the path and computes the recursive freed estimate instead of trusting the tile label; special folders and MacMaid's own data are protected.
-- **Duplicate Finder** — size-first BLAKE3 byte-exact matching with at least one copy preserved in every group.
-- **Large & Old Files** — read-only discovery of large user files; selected files move to Trash.
-- **Smart Downloads** — categorizes installers, archives, incomplete downloads and duplicate filenames.
+- **Duplicate Finder** — size, 4 KiB prefix and full SHA-256 byte-exact matching with at least one copy preserved in every group. Automatic selection keeps the copy in the most deliberate location (Pictures, Documents, Desktop, other folders, Downloads last). Package contents (Final Cut, GarageBand, Photo Booth, virtual machines, disk images) and version-controlled working trees are not scanned. Trashing duplicates needs the user-file opt-in, and right before each move MacMaid re-reads the selected copy and a kept copy and stops if they are no longer byte-identical or if the "kept" copy is only a link to the selected one.
+- **Large & Old Files** — read-only discovery of large user files; selected files move to Trash after the user-file opt-in. Cloud-only (dataless) files and files inside packages are not listed, and a file whose modification time cannot be read never counts as old.
+- **Smart Downloads** — categorizes installers, archives, stale partial downloads and verified copies. A partial download is offered only once it is at least a day old, and a "copy" (`Report (1).pdf`) only when its original sits beside it with identical content. Only installers are pre-selected, and every move needs the user-file opt-in.
 - **Browser Privacy** — separates disposable cache from cookies, sessions, history and other persistent site data. Only disposable cache can be selected.
 - **Health & Doctor** — reports macOS capabilities, Full Disk Access limits and local APFS snapshots.
-- **History & Recovery** — records operations and restores items still present in Trash.
-- **Settings** — English/Turkish UI, light/dark appearance, protected-path whitelist and update checks.
+- **History & Recovery** — records operations and restores items still present in Trash. A restore is reviewed like any other operation, and only the exact item MacMaid moved there (same device and inode) is restored; a different file that later took the same Trash name is refused.
+- **Settings** — English/Turkish UI, light/dark appearance, protected-path whitelist and update checks. Whitelist rules match regardless of letter case and of the `/tmp`, `/var`, `/etc` and `/System/Volumes/Data` aliases; relative rules and invalid patterns are refused. Only MacMaid release pages on github.com are opened.
 
 ## Safety model
 
@@ -114,6 +117,8 @@ MacMaid is deliberately conservative:
 - Protected paths, MacMaid configuration and audit logs are never cleanup candidates.
 - Browser cookies, sessions, history and site data are never selected.
 - A process graceful stop never escalates to SIGKILL automatically.
+- The review shows the full target path, the reason and whether each item can be restored; a plan in which only some items are recoverable is labelled "Mixed". The opt-in sentence names what the plan does. Authorize & Execute is disabled for one second after a review opens, and neither Enter nor Space can trigger it.
+- After an operation every skipped item and failure reason is shown; a run that changed nothing is never announced as completed.
 - Inaccessible or incomplete scans are surfaced and cannot be used for cleanup.
 
 If safety cannot be proven, the operation is skipped or rejected.
@@ -149,11 +154,13 @@ The harness compiles every workspace test target with `cargo test --no-run --off
 fetched and nothing runs in that phase), discovers the test executables from cargo's artifact
 messages instead of globbing stale binaries, and then runs each of them under `sandbox-exec` with
 a disposable `HOME` and `TMPDIR` below `build/test-sandbox/`. Inside that sandbox all network
-access and every write outside the fixture are denied, so scanning, review, Trash moves and
-restore are exercised against fixture data only. Doctests run inside the same boundary.
+access, every write outside the fixture and every signal to a process outside the sandbox are
+denied, so scanning, review, Trash moves, restore and process control are exercised against fixture
+data and test-owned processes only. Doctests run inside the same boundary.
 
-Useful flags: `--keep` keeps the fixture for inspection, `--self-check` additionally probes that
-writes outside the fixture and outbound connections are rejected, and arguments after `--` are
+Every run first probes that writes outside the fixture, outbound connections and signals to
+outside processes are rejected (`--skip-self-check` skips the probes). `--keep` keeps the fixture
+for inspection, and arguments after `--` are
 forwarded to every test executable (for example `./scripts/test-sandboxed.sh -- --nocapture`).
 
 `./scripts/test-sandboxed.sh` is defense in depth, not a substitute for the product's review,
