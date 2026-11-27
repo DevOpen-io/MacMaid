@@ -14,7 +14,9 @@ use macmaid_core::smart_downloads::{DownloadItem, SmartDownloadsReport};
 use macmaid_core::snapshots::SnapshotInfo;
 use macmaid_core::system::DiskStats;
 use macmaid_gui::branding::BrandedLogo;
-use macmaid_gui::modals::review_modal::{render_review_modal, ModalAction, ReviewModalState};
+use macmaid_gui::modals::review_modal::{
+    plan_recovery_label, render_review_modal, ModalAction, ReviewModalState, CONFIRM_ARM_DELAY,
+};
 use macmaid_gui::theme::ThemeMode;
 use macmaid_gui::views::app_uninstaller::{
     render_app_uninstaller_view, AppUninstallerAction, AppUninstallerViewState,
@@ -93,8 +95,70 @@ fn stage_snapshot_modal_state() -> ReviewModalState {
         staged: Some(staged),
         allow_extra_opt_in: false,
         is_executing: false,
-        staged_at: Some(Instant::now()),
+        // Past the arming delay, so a test click reaches the button the way a deliberate click
+        // does. The arming delay itself has its own test.
+        staged_at: Instant::now()
+            .checked_sub(CONFIRM_ARM_DELAY + std::time::Duration::from_millis(50)),
     }
+}
+
+fn key(key: egui::Key, pressed: bool) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+/// Position of the painted confirm label after a few settle frames.
+fn confirm_center(ctx: &egui::Context, theme: ThemeMode, state: &mut ReviewModalState) -> Pos2 {
+    let _ = render_modal_frame(ctx, theme, Language::English, state, Vec::new());
+    let _ = render_modal_frame(ctx, theme, Language::English, state, Vec::new());
+    let (output, _) = render_modal_frame(ctx, theme, Language::English, state, Vec::new());
+    painted_texts(&output)
+        .into_iter()
+        .find(|(text, _)| text == "Authorize & Execute")
+        .expect("confirm button label")
+        .1
+        .center()
+}
+
+fn click(
+    ctx: &egui::Context,
+    theme: ThemeMode,
+    state: &mut ReviewModalState,
+    pos: Pos2,
+) -> ModalAction {
+    let _ = render_modal_frame(
+        ctx,
+        theme,
+        Language::English,
+        state,
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let (_, action) = render_modal_frame(
+        ctx,
+        theme,
+        Language::English,
+        state,
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    action
 }
 
 fn render_modal_frame(
@@ -124,34 +188,173 @@ fn enter_key_never_confirms_safety_review_modal() {
     theme.apply(&ctx);
     let mut state = stage_snapshot_modal_state();
     state.allow_extra_opt_in = true;
+    let _ = confirm_center(&ctx, theme, &mut state);
 
+    // Walk keyboard focus through every focusable widget of the modal — the checkbox, Cancel and
+    // the confirm button — and press Enter and Space at each stop. A button that keeps focus
+    // would be activated by either key, so this fails if the destructive button can be reached
+    // and fired from the keyboard.
+    let mut actions = Vec::new();
+    for _ in 0..8 {
+        let _ = render_modal_frame(
+            &ctx,
+            theme,
+            Language::English,
+            &mut state,
+            vec![key(egui::Key::Tab, true), key(egui::Key::Tab, false)],
+        );
+        for activation in [egui::Key::Enter, egui::Key::Space] {
+            let (_, action) = render_modal_frame(
+                &ctx,
+                theme,
+                Language::English,
+                &mut state,
+                vec![key(activation, true)],
+            );
+            actions.push(action);
+            let (_, action) = render_modal_frame(
+                &ctx,
+                theme,
+                Language::English,
+                &mut state,
+                vec![key(activation, false)],
+            );
+            actions.push(action);
+        }
+    }
+    assert!(
+        actions
+            .iter()
+            .all(|action| !matches!(action, ModalAction::Confirm { .. })),
+        "neither Enter nor Space may ever authorize a destructive action"
+    );
+
+    // Positive control: the same armed, opted-in modal is confirmable by an explicit click, so
+    // the refusals above came from the keyboard guard and not from a disabled button.
+    let pos = confirm_center(&ctx, theme, &mut state);
+    assert!(matches!(
+        click(&ctx, theme, &mut state, pos),
+        ModalAction::Confirm { allow_extra: true }
+    ));
+}
+
+#[test]
+fn confirm_stays_disabled_right_after_a_review_opens() {
+    let ctx = egui::Context::default();
+    let theme = ThemeMode::Dark;
+    theme.apply(&ctx);
+    let mut state = stage_snapshot_modal_state();
+    state.allow_extra_opt_in = true;
+    // Opened just now, as after the click that staged it.
+    state.staged_at = Some(Instant::now());
+    let pos = confirm_center(&ctx, theme, &mut state);
+    assert!(
+        matches!(click(&ctx, theme, &mut state, pos), ModalAction::None),
+        "a second click of a double click must not land on Authorize & Execute"
+    );
+
+    state.staged_at = Instant::now().checked_sub(CONFIRM_ARM_DELAY);
+    let pos = confirm_center(&ctx, theme, &mut state);
+    assert!(matches!(
+        click(&ctx, theme, &mut state, pos),
+        ModalAction::Confirm { allow_extra: true }
+    ));
+}
+
+#[test]
+fn a_plan_with_some_permanent_items_is_never_called_reversible() {
+    use macmaid_core::models::{CleanupAction, CleanupCategory, CleanupItem, RiskLevel};
+    use macmaid_core::review::cleanup_plan;
+
+    let trash_move = CleanupItem::new(
+        CleanupCategory::Installers,
+        "old.dmg",
+        Some(PathBuf::from("/Users/tester/Downloads/old.dmg")),
+        10,
+        RiskLevel::Moderate,
+        "fixture",
+        CleanupAction::move_to_trash(),
+    );
+    let delete = CleanupItem::new(
+        CleanupCategory::UserCaches,
+        "cache",
+        Some(PathBuf::from("/Users/tester/Library/Caches/com.example")),
+        10,
+        RiskLevel::Safe,
+        "fixture",
+        CleanupAction::remove_path(),
+    );
+    let mixed = cleanup_plan("Smart Clean", &[trash_move.clone(), delete.clone()]);
+    let label = plan_recovery_label(&mixed, Language::English);
+    assert!(
+        label.starts_with("Mixed") && label.contains("1 permanent"),
+        "{label}"
+    );
+    assert_eq!(
+        plan_recovery_label(
+            &cleanup_plan("Smart Clean", &[trash_move]),
+            Language::English
+        ),
+        "Reversible via Trash"
+    );
+    assert_eq!(
+        plan_recovery_label(&cleanup_plan("Smart Clean", &[delete]), Language::English),
+        "Permanent Action"
+    );
+    assert!(plan_recovery_label(&mixed, Language::Turkish).starts_with("Karışık"));
+}
+
+#[test]
+fn the_opt_in_sentence_names_what_this_plan_does() {
+    let ctx = egui::Context::default();
+    let theme = ThemeMode::Dark;
+    theme.apply(&ctx);
+    let mut state = stage_snapshot_modal_state();
     let _ = render_modal_frame(&ctx, theme, Language::English, &mut state, Vec::new());
-    let (_, action) = render_modal_frame(
-        &ctx,
-        theme,
-        Language::English,
-        &mut state,
-        vec![
-            egui::Event::Key {
-                key: egui::Key::Enter,
-                physical_key: Some(egui::Key::Enter),
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            },
-            egui::Event::Key {
-                key: egui::Key::Enter,
-                physical_key: Some(egui::Key::Enter),
-                pressed: false,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ],
+    let (output, _) = render_modal_frame(&ctx, theme, Language::English, &mut state, Vec::new());
+    let texts: Vec<String> = painted_texts(&output)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == macmaid_core::review::OPT_IN_SNAPSHOTS),
+        "{texts:?}"
     );
     assert!(
-        matches!(action, ModalAction::None),
-        "Enter key must never authorize deletion or destructive actions"
+        !texts
+            .iter()
+            .any(|text| text == macmaid_core::review::OPT_IN_USER_DATA),
+        "snapshot thinning is not user data deletion"
     );
+}
+
+#[test]
+fn every_review_sentence_has_a_turkish_entry() {
+    use macmaid_core::review::{
+        OPT_IN_FORCE_KILL, OPT_IN_PERMANENT_DELETE, OPT_IN_SNAPSHOTS, OPT_IN_USER_DATA,
+        OPT_IN_USER_FILES_TO_TRASH,
+    };
+    for key in [
+        OPT_IN_USER_DATA,
+        OPT_IN_USER_FILES_TO_TRASH,
+        OPT_IN_PERMANENT_DELETE,
+        OPT_IN_FORCE_KILL,
+        OPT_IN_SNAPSHOTS,
+    ] {
+        assert_ne!(translate(key, Language::Turkish), key, "{key}");
+    }
+    let service = OperationService::default();
+    let snapshot = service
+        .stage_snapshots(2 * 1024 * 1024 * 1024)
+        .expect("stage snapshots");
+    for text in [
+        snapshot.plan().impact.as_str(),
+        snapshot.plan().items[0].reason.as_str(),
+    ] {
+        assert_ne!(translate(text, Language::Turkish), text, "{text}");
+    }
 }
 
 #[test]
@@ -538,6 +741,7 @@ fn populated_history_state() -> HistoryViewState {
             status: "completed".into(),
             error: None,
             trash_path: None,
+            trash_identity: None,
             processed_estimated_bytes: 1_200_000_000,
             estimated_reclaimed_bytes: 1_200_000_000,
             reclaim_status: Some("estimated".into()),

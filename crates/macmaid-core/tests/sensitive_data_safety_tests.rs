@@ -557,8 +557,9 @@ fn duplicates_large_files_and_downloads_enforce_safety_rules() {
         .stage_duplicate_trash(&groups, vec![dup2.clone()])
         .expect("stage copy2");
     fs::remove_file(&dup1).expect("simulate copy1 disappearing before execute");
+    // The opt-in is given, so the refusal below can only come from the surviving-copy check.
     let err = service
-        .execute(staged, false)
+        .execute(staged, true)
         .expect_err("must refuse when no surviving copy remains at execution");
     assert!(err.contains("surviving copy"), "unexpected error: {err}");
     assert!(dup2.is_file(), "copy2 must be preserved when refused");
@@ -570,6 +571,16 @@ fn duplicates_large_files_and_downloads_enforce_safety_rules() {
     // Smart Downloads must omit whitelisted files and symlinks.
     let normal_incomplete = downloads.join("pending.crdownload");
     fs::write(&normal_incomplete, b"part").expect("crdownload");
+    // A partial download is only offered once it is old enough not to be in progress.
+    fs::File::options()
+        .write(true)
+        .open(&normal_incomplete)
+        .and_then(|file| {
+            file.set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86400),
+            )
+        })
+        .expect("age the partial download");
     let sym_incomplete = downloads.join("link.crdownload");
     symlink(&normal_incomplete, &sym_incomplete).expect("symlink");
     let dl_report = SmartDownloadsScanner::scan(0, None);

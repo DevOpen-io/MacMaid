@@ -157,9 +157,7 @@ impl MemoryService {
             let uid = proc_.user_id().map(|u| **u);
             let is_protected = raw_pid == 1
                 || raw_pid == std::process::id()
-                || self.protected_names.contains(name.as_str())
-                || exe.contains("/System/Library/")
-                || exe.contains("/usr/libexec/")
+                || is_protected_process(&self.protected_names, &name, &exe)
                 || uid.is_none_or(|process_uid| process_uid != current_uid);
 
             let category = if is_protected {
@@ -238,12 +236,16 @@ impl MemoryService {
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
 
-            if self.protected_names.contains(name.as_ref())
-                || exe.contains("/System/Library/")
-                || exe.contains("/usr/libexec/")
-            {
+            if is_protected_process(&self.protected_names, &name, &exe) {
                 return Err(format!(
                     "Process '{name}' is protected and cannot be terminated"
+                ));
+            }
+            // Without an executable path the process identity cannot be compared with the one
+            // that was reviewed, so no signal is sent.
+            if exe.is_empty() {
+                return Err(format!(
+                    "The executable of process '{name}' (PID {pid}) could not be read; its identity cannot be verified"
                 ));
             }
 
@@ -284,6 +286,24 @@ impl MemoryService {
 
         Ok(())
     }
+}
+
+/// Whether a process is protected, by its reported name, by its executable's file name (process
+/// names can be shortened by the kernel) or by a system executable location.
+pub fn is_protected_process<S: std::hash::BuildHasher>(
+    protected_names: &std::collections::HashSet<&'static str, S>,
+    name: &str,
+    executable: &str,
+) -> bool {
+    let executable_name = Path::new(executable)
+        .file_name()
+        .map(|file| file.to_string_lossy().to_string())
+        .unwrap_or_default();
+    protected_names.contains(name)
+        || (!executable_name.is_empty() && protected_names.contains(executable_name.as_str()))
+        || executable.starts_with("/System/")
+        || executable.contains("/System/Library/")
+        || executable.contains("/usr/libexec/")
 }
 
 fn application_name_for_executable(executable: &str) -> Option<String> {

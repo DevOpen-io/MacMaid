@@ -3,9 +3,9 @@ use std::path::PathBuf;
 
 use crate::apps::{AppComponent, ApplicationManager, InstalledApplication};
 use crate::browser_storage::BrowserStorageInspector;
-use crate::cleaner::{require_normal_user, Cleaner};
+use crate::cleaner::{reject_trash_emptying_with_trash_moves, require_normal_user, Cleaner};
 use crate::developer::{DeveloperSection, DeveloperStorageCenter};
-use crate::duplicates::DuplicateGroup;
+use crate::duplicates::{verify_duplicate_selection, DuplicateCheck, DuplicateGroup};
 use crate::memory::{MemoryService, ProcessInfo};
 use crate::models::{
     ActionType, CleanupAction, CleanupCategory, CleanupItem, OperationResult, RiskLevel,
@@ -13,10 +13,11 @@ use crate::models::{
 use crate::purge::{ProjectArtifact, ProjectPurgeManager};
 use crate::review::{
     analyzer_trash_plan, cleanup_plan, developer_plan, downloads_trash_plan, duplicate_trash_plan,
-    large_files_trash_plan, process_plan, purge_plan, snapshot_plan, ReviewPlan,
+    large_files_trash_plan, process_plan, purge_plan, snapshot_plan, ReviewPlan, TrashPlanEntry,
     AUTHORIZATION_MANAGER,
 };
 use crate::safety::PathSafety;
+use crate::scanner::revalidate_cleanup_items;
 use crate::snapshots::SnapshotManager;
 use crate::system::size_of;
 
@@ -55,6 +56,10 @@ enum OperationKind {
     },
     Snapshots {
         target_bytes: u64,
+    },
+    Restore {
+        trash_path: PathBuf,
+        original_path: PathBuf,
     },
     BrowserCaches {
         items: Vec<CleanupItem>,
@@ -130,6 +135,8 @@ impl OperationService {
         if items.is_empty() {
             return Err("No cleanup items were selected".into());
         }
+        reject_trash_emptying_with_trash_moves(&items)?;
+        let items = expand_trash_emptying(items)?;
         for item in &items {
             if item.action.kind == ActionType::MoveToTrash {
                 let path = item
@@ -138,6 +145,9 @@ impl OperationService {
                     .ok_or_else(|| "Trash item has no path".to_string())?;
                 require_utf8_trash_targets(std::slice::from_ref(path))?;
             }
+        }
+        for (item, verdict) in items.iter().zip(revalidate_cleanup_items(&items)) {
+            verdict.map_err(|error| format!("{}: {error}", item.label))?;
         }
         self.stage(
             cleanup_plan("Smart Clean", &items),
@@ -190,15 +200,21 @@ impl OperationService {
         }
         require_utf8_trash_targets(&paths)?;
         let mut total = 0u64;
+        let mut entries = Vec::with_capacity(paths.len());
         for path in &paths {
             source.validate(path)?;
-            total = total.saturating_add(size_of(path, None));
+            let bytes = size_of(path, None);
+            total = total.saturating_add(bytes);
+            entries.push(TrashPlanEntry {
+                path: path.clone(),
+                bytes,
+            });
         }
         let plan = match source {
-            TrashSource::Analyzer => analyzer_trash_plan(&paths, total),
-            TrashSource::Duplicate => duplicate_trash_plan(&paths, total),
-            TrashSource::LargeFile => large_files_trash_plan(&paths, total),
-            TrashSource::Download => downloads_trash_plan(&paths, total),
+            TrashSource::Analyzer => analyzer_trash_plan(&entries, total),
+            TrashSource::Duplicate => duplicate_trash_plan(&entries, total),
+            TrashSource::LargeFile => large_files_trash_plan(&entries, total),
+            TrashSource::Download => downloads_trash_plan(&entries, total),
         };
         self.stage(
             plan,
@@ -219,48 +235,27 @@ impl OperationService {
             return Err("No duplicate files were selected".into());
         }
         require_utf8_trash_targets(&selected)?;
+        // Staging runs on the interface thread, so it proves the selection with metadata only;
+        // execution re-reads every touched file before anything moves.
+        verify_duplicate_selection(groups, &selected, DuplicateCheck::Metadata)?;
         let mut total = 0u64;
-        for path in &selected {
-            let path_string = path.to_string_lossy();
-            if !groups
-                .iter()
-                .any(|group| group.files.iter().any(|file| file == &path_string))
-            {
-                return Err(format!(
-                    "Selected path is not part of a reviewed duplicate group: {}",
-                    path.display()
-                ));
-            }
-        }
-        for group in groups {
-            let group_selected = group
-                .files
-                .iter()
-                .filter(|path| selected.iter().any(|candidate| candidate == *path))
-                .count();
-            if group_selected == group.files.len() {
-                return Err("At least one copy in every duplicate group must be preserved".into());
-            }
-            if group_selected > 0 {
-                let surviving_copy = group
-                    .files
-                    .iter()
-                    .filter(|path| !selected.iter().any(|candidate| candidate == *path))
-                    .any(|path| std::path::Path::new(path).is_file());
-                if !surviving_copy {
-                    return Err(
-                        "A duplicate group only has selected or missing copies; nothing would be preserved"
-                            .into(),
-                    );
-                }
-                total = total.saturating_add(group_selected as u64 * group.size);
-            }
-        }
+        let mut entries = Vec::with_capacity(selected.len());
         for path in &selected {
             TrashSource::Duplicate.validate(path)?;
+            let path_string = path.to_string_lossy();
+            let bytes = groups
+                .iter()
+                .find(|group| group.files.iter().any(|file| file == &path_string))
+                .map(|group| group.size)
+                .unwrap_or_default();
+            total = total.saturating_add(bytes);
+            entries.push(TrashPlanEntry {
+                path: path.clone(),
+                bytes,
+            });
         }
         self.stage(
-            duplicate_trash_plan(&selected, total),
+            duplicate_trash_plan(&entries, total),
             OperationKind::Trash {
                 source: TrashSource::Duplicate,
                 paths: selected,
@@ -294,6 +289,31 @@ impl OperationService {
         self.stage(
             snapshot_plan(target_gb),
             OperationKind::Snapshots { target_bytes },
+        )
+    }
+
+    /// Review a History restore. Moving an item out of the Trash changes the user's folders too,
+    /// so it goes through the same single-use review as every other operation.
+    pub fn stage_restore(
+        &self,
+        trash_path: PathBuf,
+        original_path: PathBuf,
+    ) -> Result<StagedOperation, String> {
+        PathSafety::validate_restore_source(&trash_path).map_err(|error| error.to_string())?;
+        PathSafety::validate_restore_destination(&original_path)
+            .map_err(|error| error.to_string())?;
+        if std::fs::symlink_metadata(&original_path).is_ok() {
+            return Err(format!(
+                "Original path already exists: {}",
+                original_path.display()
+            ));
+        }
+        self.stage(
+            crate::review::restore_plan(&trash_path, &original_path),
+            OperationKind::Restore {
+                trash_path,
+                original_path,
+            },
         )
     }
 
@@ -374,11 +394,53 @@ impl OperationService {
         let execution: Result<(), String> = (|| {
             match staged.kind {
                 OperationKind::Cleanup(items) => {
-                    let result =
+                    // Every item is checked again against what its scanner would offer now; an
+                    // item that no longer qualifies is reported as failed and never executed.
+                    reject_trash_emptying_with_trash_moves(&items)?;
+                    let verdicts = revalidate_cleanup_items(&items);
+                    let mut current = Vec::with_capacity(items.len());
+                    let mut refused = Vec::new();
+                    for (item, verdict) in items.into_iter().zip(verdicts) {
+                        match verdict {
+                            Ok(()) => current.push(item),
+                            Err(error) => {
+                                // A refused item is a failure and is audited like one.
+                                self.cleaner
+                                    .logger
+                                    .ensure_audit_safe()
+                                    .map_err(|error| error.to_string())?;
+                                self.cleaner
+                                    .logger
+                                    .log_item(
+                                        &item,
+                                        "failed",
+                                        Some(&error),
+                                        &operation_id,
+                                        None,
+                                        0,
+                                        0,
+                                        None,
+                                    )
+                                    .map_err(|error| error.to_string())?;
+                                refused.push(format!("{}: {error}", item.label));
+                            }
+                        }
+                    }
+                    let nothing_ran = current.is_empty();
+                    let result = if nothing_ran {
+                        crate::models::OperationResult::default()
+                    } else {
                         self.cleaner
-                            .execute(&items, true, extra_opt_in, |_, _, _, _| {})?;
+                            .execute(&current, true, extra_opt_in, |_, _, _, _| {})?
+                    };
                     report = report_from_clean_result(staged.plan.title, result);
+                    report.failed += refused.len();
+                    report.details.extend(refused);
                     report.scope = "clean".into();
+                    if nothing_ran {
+                        // The cleaner did not run, so it wrote no summary; write one here.
+                        self.log_operation_summary(&report, &operation_id)?;
+                    }
                 }
                 OperationKind::Purge(artifacts) => {
                     for artifact in artifacts {
@@ -411,42 +473,14 @@ impl OperationService {
                     duplicate_groups,
                 } => {
                     if source == TrashSource::Duplicate {
-                        for path in &paths {
-                            if !duplicate_groups.iter().any(|group| {
-                                group
-                                    .files
-                                    .iter()
-                                    .any(|file| file == &path.to_string_lossy())
-                            }) {
-                                return Err(format!(
-                                    "Duplicate selection changed before execution: {}",
-                                    path.display()
-                                ));
-                            }
-                        }
-                        for group in &duplicate_groups {
-                            let touches_selection = group.files.iter().any(|file| {
-                                paths
-                                    .iter()
-                                    .any(|path| path.to_string_lossy() == file.as_str())
-                            });
-                            if touches_selection
-                                && !group
-                                    .files
-                                    .iter()
-                                    .filter(|file| {
-                                        !paths
-                                            .iter()
-                                            .any(|path| path.to_string_lossy() == file.as_str())
-                                    })
-                                    .any(|file| std::path::Path::new(file).is_file())
-                            {
-                                return Err(
-                                    "Duplicate cleanup cancelled because no surviving copy remains"
-                                        .into(),
-                                );
-                            }
-                        }
+                        // Re-read every selected copy and a kept copy of each touched group. A
+                        // copy edited, replaced or swapped for a link since the scan stops the
+                        // whole operation before the first move.
+                        verify_duplicate_selection(
+                            &duplicate_groups,
+                            &paths,
+                            DuplicateCheck::Content,
+                        )?;
                     }
                     for path in paths {
                         if let Err(error) = source.validate(&path) {
@@ -515,6 +549,16 @@ impl OperationService {
                         });
                     }
                     report.details.push(result.output);
+                }
+                OperationKind::Restore {
+                    trash_path,
+                    original_path,
+                } => {
+                    let restored =
+                        crate::recovery::RecoveryCenter::restore(&trash_path, &original_path)?;
+                    report
+                        .details
+                        .push(format!("Restored: {}", restored.display()));
                 }
                 OperationKind::BrowserCaches { items } => {
                     let requested_paths = items
@@ -585,6 +629,63 @@ impl OperationService {
             .log_summary(&report.title, &summary, operation_id)
             .map_err(|error| error.to_string())
     }
+}
+
+/// Replace a reviewed "empty Trash" item with one permanent-delete item per entry now in Trash.
+///
+/// Emptying the Trash used to remove whatever `~/.Trash` held at execution time, including items
+/// moved there after the review. Each entry is now listed in the plan by name, and execution can
+/// only delete those exact entries; anything trashed later stays recoverable.
+fn expand_trash_emptying(items: Vec<CleanupItem>) -> Result<Vec<CleanupItem>, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut expanded = Vec::with_capacity(items.len());
+    for item in items {
+        let empties_trash_root = item.category == CleanupCategory::Trash
+            && item.action.kind == ActionType::RemoveChildren;
+        if !empties_trash_root {
+            expanded.push(item);
+            continue;
+        }
+        let trash = crate::safety::dirs_home()
+            .map(|home| home.join(".Trash"))
+            .ok_or_else(|| "Home directory unavailable".to_string())?;
+        if item.path.as_deref() != Some(trash.as_path()) {
+            return Err("Only ~/.Trash can be emptied".into());
+        }
+        let uid = unsafe { libc::getuid() };
+        let mut children = Vec::new();
+        for entry in std::fs::read_dir(&trash).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.uid() != uid || entry.file_name() == ".DS_Store" {
+                continue;
+            }
+            let bytes = if meta.file_type().is_symlink() {
+                0
+            } else {
+                size_of(&path, None)
+            };
+            children.push(CleanupItem::new(
+                CleanupCategory::Trash,
+                entry.file_name().to_string_lossy().to_string(),
+                Some(path),
+                bytes,
+                RiskLevel::Aggressive,
+                "Item in Trash; deleted permanently",
+                CleanupAction::remove_path(),
+            ));
+        }
+        if children.is_empty() {
+            return Err("Trash has no items to delete".into());
+        }
+        children.sort_by(|a, b| a.path.cmp(&b.path));
+        expanded.extend(children);
+    }
+    Ok(expanded)
 }
 
 /// Refuse a Trash target whose native path cannot be written back losslessly.

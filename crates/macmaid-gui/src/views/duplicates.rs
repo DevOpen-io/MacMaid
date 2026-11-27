@@ -176,12 +176,10 @@ pub fn render_duplicates_view(
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if ui.button(t("Select Duplicates (Auto)")).clicked() {
-                state.selected_paths.clear();
-                for group in &state.groups {
-                    for path in group.files.iter().skip(1) {
-                        state.selected_paths.insert(path.clone());
-                    }
-                }
+                // Core orders every group so the copy in the most deliberate location is kept.
+                state.selected_paths = macmaid_core::duplicates::redundant_copies(&state.groups)
+                    .into_iter()
+                    .collect();
             }
             if ui.button(t("Deselect All")).clicked() {
                 state.selected_paths.clear();

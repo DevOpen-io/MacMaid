@@ -145,11 +145,24 @@ impl BrowserStorageInspector {
     }
 
     pub fn validate_cache_paths(raw_paths: &[PathBuf]) -> Result<Vec<PathBuf>, PathSafetyError> {
-        let known = Self::inspect()
+        Self::validate_cache_paths_against(&Self::known_cache_paths(), raw_paths)
+    }
+
+    /// Every disposable cache path the inspector currently reports. Building it reads every
+    /// browser profile, so a caller validating several items builds it once.
+    pub fn known_cache_paths() -> std::collections::HashSet<PathBuf> {
+        Self::inspect()
             .into_iter()
             .flat_map(|report| report.cache_paths)
             .map(|entry| PathBuf::from(entry.path))
-            .collect::<std::collections::HashSet<_>>();
+            .collect()
+    }
+
+    /// [`Self::validate_cache_paths`] against an inventory the caller already built.
+    pub fn validate_cache_paths_against(
+        known: &std::collections::HashSet<PathBuf>,
+        raw_paths: &[PathBuf],
+    ) -> Result<Vec<PathBuf>, PathSafetyError> {
         let uid = unsafe { libc::getuid() };
         let mut verified = Vec::with_capacity(raw_paths.len());
         for raw in raw_paths {

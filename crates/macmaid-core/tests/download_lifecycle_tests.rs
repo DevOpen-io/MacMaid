@@ -167,8 +167,9 @@ fn disposable_download_cancel_execute_restore_and_collision_refusal() {
 
     // Scan -> review -> execute: the file moves to Trash and the move is audited.
     let staged = stage_download(&service, &download);
+    // Downloads are the user's files, so the reviewed move carries the user-file opt-in.
     let report = service
-        .execute(staged, false)
+        .execute(staged, true)
         .expect("reviewed Trash move must execute");
     assert_eq!(report.failed, 0, "no reviewed step may fail: {report:?}");
     assert!(
@@ -208,7 +209,7 @@ fn disposable_download_cancel_execute_restore_and_collision_refusal() {
     fs::write(&second, &second_bytes).expect("second fixture download");
     let staged = stage_download(&service, &second);
     service
-        .execute(staged, false)
+        .execute(staged, true)
         .expect("second reviewed Trash move must execute");
     let second_trash_path = audit_trash_path(&service, &second);
     let occupied_bytes = b"a newer file now occupies the original path".to_vec();

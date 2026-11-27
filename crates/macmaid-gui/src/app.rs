@@ -114,7 +114,6 @@ enum WorkerMessage {
     DoctorScanned(Result<(Vec<DiagnosticCheck>, Vec<SnapshotInfo>), String>),
     UpdateChecked(Result<UpdateStatus, String>),
     HistoryLoaded(HistoryResult),
-    RestoreFinished(Result<String, String>),
     OperationFinished(Result<OperationReport, String>),
 }
 
@@ -270,6 +269,45 @@ impl MacMaidGuiApp {
         self.global_status = Some((format!("{}: {}", self.t("Error"), message.into()), true));
     }
 
+    /// A new scan replaces the items an open review was built from, so the review of that scope
+    /// is closed and every token already issued for the scope becomes stale.
+    fn invalidate_reviews_for(&mut self, scope: &str) {
+        macmaid_core::review::AUTHORIZATION_MANAGER.bump_generation(scope);
+        if !self.review_modal.is_executing
+            && self
+                .review_modal
+                .staged
+                .as_ref()
+                .is_some_and(|staged| staged.scope() == scope)
+        {
+            self.review_modal.staged = None;
+            self.review_modal.staged_at = None;
+            self.review_modal.allow_extra_opt_in = false;
+        }
+    }
+
+    /// After an operation the selection of its scope names items that were just moved or
+    /// deleted, so it is cleared whichever tab is visible.
+    fn clear_selection_for_scope(&mut self, scope: &str) {
+        match scope {
+            "clean" => self.smart_clean_state.selected_ids.clear(),
+            "duplicates" => self.duplicates_state.selected_paths.clear(),
+            "large-files" => self.large_files_state.selected_paths.clear(),
+            "downloads" => self.downloads_state.selected_paths.clear(),
+            "purge" => self.project_purge_state.selected_paths.clear(),
+            "browser" => self.browser_state.selected_cache_paths.clear(),
+            _ => {}
+        }
+    }
+
+    /// Staging from a list that is being rescanned would review items of the previous scan.
+    fn refuse_while_scanning(&mut self, scanning: bool) -> bool {
+        if scanning {
+            self.set_error(self.t("Wait for the scan to finish before reviewing."));
+        }
+        scanning
+    }
+
     fn open_review(&mut self, staged: Result<StagedOperation, String>, allow_extra_default: bool) {
         match staged {
             Ok(operation) => {
@@ -287,6 +325,7 @@ impl MacMaidGuiApp {
             return;
         }
         self.smart_clean_state.is_scanning = true;
+        self.invalidate_reviews_for("clean");
         let scan = self.scan_progress.begin(ScanScope::SmartClean);
         let generation = scan.generation();
         let profile = self.smart_clean_state.profile;
@@ -639,6 +678,7 @@ impl MacMaidGuiApp {
             return;
         }
         self.duplicates_state.is_scanning = true;
+        self.invalidate_reviews_for("duplicates");
         let scan = self.scan_progress.begin(ScanScope::Duplicates);
         let generation = scan.generation();
         let paths = self.duplicates_state.search_paths.clone();
@@ -665,6 +705,7 @@ impl MacMaidGuiApp {
             return;
         }
         self.large_files_state.is_scanning = true;
+        self.invalidate_reviews_for("large-files");
         let scan = self.scan_progress.begin(ScanScope::LargeFiles);
         let generation = scan.generation();
         let paths = self.large_files_state.search_paths.clone();
@@ -693,6 +734,7 @@ impl MacMaidGuiApp {
             return;
         }
         self.downloads_state.is_scanning = true;
+        self.invalidate_reviews_for("downloads");
         let generation = self.scan_progress.begin(ScanScope::Downloads).generation();
         self.spawn(ctx, move |tx| {
             let result =
@@ -716,6 +758,7 @@ impl MacMaidGuiApp {
             return;
         }
         self.browser_state.is_scanning = true;
+        self.invalidate_reviews_for("browser");
         let generation = self
             .scan_progress
             .begin(ScanScope::BrowserPrivacy)
@@ -1046,23 +1089,6 @@ impl MacMaidGuiApp {
                         Err(error) => self.set_error(error),
                     }
                 }
-                WorkerMessage::RestoreFinished(Ok(message)) => {
-                    // A restore put a directory entry back: every listing that predates it may be
-                    // describing storage that has changed.
-                    self.invalidate_treemap_listings();
-                    self.global_status = Some((message, false));
-                    self.start_disk_stats_probe(ctx);
-                    self.auto_started.remove(&NavTab::History);
-                    if self.current_tab == NavTab::History {
-                        self.start_history_load(ctx);
-                    }
-                }
-                WorkerMessage::RestoreFinished(Err(error)) => {
-                    // A failed restore may still have moved the item out of Trash, so the listings
-                    // are dropped for the same reason.
-                    self.invalidate_treemap_listings();
-                    self.set_error(error);
-                }
                 WorkerMessage::OperationFinished(result) => {
                     self.review_modal.is_executing = false;
                     self.review_modal.staged = None;
@@ -1072,9 +1098,17 @@ impl MacMaidGuiApp {
                     match result {
                         Ok(report) => {
                             let treemap_patched = self.update_treemap_after_operation(&report);
+                            if report.scope == "restore" {
+                                // A restore put a directory entry back: every listing that
+                                // predates it may describe storage that has changed.
+                                self.invalidate_treemap_listings();
+                                self.auto_started.remove(&NavTab::History);
+                            }
+                            self.clear_selection_for_scope(&report.scope);
+                            let headline = operation_headline(&report);
                             let mut message = format!(
                                 "{} · {} {}",
-                                self.t("Operation completed."),
+                                self.t(headline),
                                 human_bytes(report.reclaimed_bytes),
                                 self.t("reclaimed")
                             );
@@ -1092,7 +1126,28 @@ impl MacMaidGuiApp {
                                     self.t("Failed")
                                 ));
                             }
-                            self.global_status = Some((message, report.failed > 0));
+                            if report.skipped > 0 {
+                                message.push_str(&format!(
+                                    " · {} {}",
+                                    report.skipped,
+                                    self.t("Skipped")
+                                ));
+                            }
+                            // Every reason an item was skipped or failed is shown, not only the
+                            // counts, so a run that changed nothing never reads as a success.
+                            for detail in report.details.iter().take(MAX_STATUS_DETAILS) {
+                                message.push('\n');
+                                message.push_str(detail);
+                            }
+                            if report.details.len() > MAX_STATUS_DETAILS {
+                                message.push_str(&format!(
+                                    "\n… {} {}",
+                                    report.details.len() - MAX_STATUS_DETAILS,
+                                    self.t("more in History")
+                                ));
+                            }
+                            self.global_status =
+                                Some((message, report.failed > 0 || report.skipped > 0));
                             if !(report.scope == "analyzer" && treemap_patched) {
                                 self.refresh_after_operation(&report.scope, ctx);
                             }
@@ -1121,6 +1176,11 @@ impl MacMaidGuiApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // While a review is open nothing behind it may change: no tab switch and no rescan that
+        // would replace the items the review was built from.
+        if self.review_modal.staged.is_some() {
+            return;
+        }
         let shortcut_tabs = [
             NavTab::SmartClean,
             NavTab::AppUninstaller,
@@ -1221,6 +1281,7 @@ impl MacMaidGuiApp {
             }
             ("browser", NavTab::BrowserPrivacy) => self.start_browser_scan(ctx),
             ("snapshots", NavTab::HealthDoctor) => self.start_doctor(ctx),
+            ("restore", NavTab::History) => self.start_history_load(ctx),
             _ => {}
         }
     }
@@ -1250,7 +1311,9 @@ impl MacMaidGuiApp {
             SmartCleanAction::None => {}
             SmartCleanAction::TriggerScan { .. } => self.start_clean_scan(ctx),
             SmartCleanAction::StageClean(items) => {
-                self.open_review(OperationService::default().stage_clean(items), false)
+                if !self.refuse_while_scanning(self.smart_clean_state.is_scanning) {
+                    self.open_review(OperationService::default().stage_clean(items), false)
+                }
             }
         }
     }
@@ -1294,7 +1357,9 @@ impl MacMaidGuiApp {
             ProjectPurgeAction::None => {}
             ProjectPurgeAction::TriggerScan(paths) => self.start_purge_scan(paths, ctx),
             ProjectPurgeAction::StagePurge(artifacts) => {
-                self.open_review(OperationService::default().stage_purge(artifacts), false)
+                if !self.refuse_while_scanning(self.project_purge_state.is_scanning) {
+                    self.open_review(OperationService::default().stage_purge(artifacts), false)
+                }
             }
         }
     }
@@ -1354,10 +1419,14 @@ impl MacMaidGuiApp {
         match action {
             DuplicateAction::None => {}
             DuplicateAction::TriggerScan { .. } => self.start_duplicate_scan(ctx),
-            DuplicateAction::StageTrash { groups, selected } => self.open_review(
-                OperationService::default().stage_duplicate_trash(&groups, selected),
-                false,
-            ),
+            DuplicateAction::StageTrash { groups, selected } => {
+                if !self.refuse_while_scanning(self.duplicates_state.is_scanning) {
+                    self.open_review(
+                        OperationService::default().stage_duplicate_trash(&groups, selected),
+                        false,
+                    )
+                }
+            }
         }
     }
 
@@ -1365,11 +1434,15 @@ impl MacMaidGuiApp {
         match action {
             LargeFilesAction::None => {}
             LargeFilesAction::TriggerScan { .. } => self.start_large_file_scan(ctx),
-            LargeFilesAction::StageTrash(paths) => self.open_review(
-                OperationService::default()
-                    .stage_trash(macmaid_core::operations::TrashSource::LargeFile, paths),
-                false,
-            ),
+            LargeFilesAction::StageTrash(paths) => {
+                if !self.refuse_while_scanning(self.large_files_state.is_scanning) {
+                    self.open_review(
+                        OperationService::default()
+                            .stage_trash(macmaid_core::operations::TrashSource::LargeFile, paths),
+                        false,
+                    )
+                }
+            }
         }
     }
 
@@ -1377,11 +1450,15 @@ impl MacMaidGuiApp {
         match action {
             SmartDownloadsAction::None => {}
             SmartDownloadsAction::TriggerScan(days) => self.start_downloads_scan(days, ctx),
-            SmartDownloadsAction::StageTrash(paths) => self.open_review(
-                OperationService::default()
-                    .stage_trash(macmaid_core::operations::TrashSource::Download, paths),
-                false,
-            ),
+            SmartDownloadsAction::StageTrash(paths) => {
+                if !self.refuse_while_scanning(self.downloads_state.is_scanning) {
+                    self.open_review(
+                        OperationService::default()
+                            .stage_trash(macmaid_core::operations::TrashSource::Download, paths),
+                        false,
+                    )
+                }
+            }
         }
     }
 
@@ -1389,10 +1466,14 @@ impl MacMaidGuiApp {
         match action {
             BrowserPrivacyAction::None => {}
             BrowserPrivacyAction::Refresh => self.start_browser_scan(ctx),
-            BrowserPrivacyAction::StageClean(paths) => self.open_review(
-                OperationService::default().stage_browser_caches(paths),
-                false,
-            ),
+            BrowserPrivacyAction::StageClean(paths) => {
+                if !self.refuse_while_scanning(self.browser_state.is_scanning) {
+                    self.open_review(
+                        OperationService::default().stage_browser_caches(paths),
+                        false,
+                    )
+                }
+            }
         }
     }
 
@@ -1417,19 +1498,10 @@ impl MacMaidGuiApp {
             HistoryAction::Restore {
                 trash_path,
                 original_path,
-            } => {
-                let restored_label = self.t("Restored");
-                self.spawn(ctx, move |tx| {
-                    let result = std::panic::catch_unwind(|| {
-                        macmaid_core::recovery::RecoveryCenter::restore(&trash_path, &original_path)
-                    })
-                    .map_err(|_| "restore worker panicked".to_string())
-                    .and_then(|result| {
-                        result.map(|path| format!("{restored_label}: {}", path.to_string_lossy()))
-                    });
-                    let _ = tx.send(WorkerMessage::RestoreFinished(result));
-                });
-            }
+            } => self.open_review(
+                OperationService::default().stage_restore(trash_path, original_path),
+                false,
+            ),
         }
     }
 
@@ -1454,6 +1526,10 @@ impl MacMaidGuiApp {
                 Err(error) => self.settings_state.whitelist_error = Some(error.to_string()),
             },
             SettingsAction::OpenRelease(url) => {
+                if !macmaid_core::update::is_trusted_release_url(&url) {
+                    self.set_error(self.t("Only MacMaid release pages on github.com are opened."));
+                    return;
+                }
                 let _ = macmaid_core::system::run_command(
                     "/usr/bin/open",
                     &[&url],
@@ -1489,6 +1565,28 @@ impl MacMaidGuiApp {
                 });
             }
         }
+    }
+}
+
+/// How many skip or failure reasons the status banner lists before pointing to History.
+const MAX_STATUS_DETAILS: usize = 4;
+
+/// The headline of a finished operation. A run that changed nothing because every item was
+/// skipped or failed must not be announced as completed.
+fn operation_headline(report: &OperationReport) -> &'static str {
+    let changed = report.processed_bytes > 0
+        || report.trashed_bytes > 0
+        || report.reclaimed_bytes > 0
+        || !report.removed_entries.is_empty()
+        || report.scope == "memory"
+        || report.scope == "snapshots"
+        || report.scope == "restore";
+    if report.failed == 0 && report.skipped == 0 {
+        "Operation completed."
+    } else if changed {
+        "Operation finished with problems."
+    } else {
+        "Nothing was changed."
     }
 }
 
@@ -2259,5 +2357,106 @@ mod tests {
         assert!(app.treemap_cache.is_empty());
         assert!(app.treemap_state.items.is_empty());
         assert!(app.treemap_state.is_scanning || app.treemap_state.pending_refresh);
+    }
+
+    fn staged_snapshot_review() -> StagedOperation {
+        // Staging only builds a plan and a token; nothing is executed.
+        OperationService::default()
+            .stage_snapshots(2 * 1024 * 1024 * 1024)
+            .expect("stage snapshots")
+    }
+
+    fn press_command_key(app: &mut MacMaidGuiApp, ctx: &egui::Context, key: egui::Key) {
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            modifiers: egui::Modifiers::COMMAND,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.handle_shortcuts(ctx));
+    }
+
+    #[test]
+    fn shortcuts_cannot_change_anything_behind_an_open_review() {
+        let ctx = egui::Context::default();
+        let mut app = MacMaidGuiApp::new();
+        app.current_tab = NavTab::HealthDoctor;
+        app.review_modal.staged = Some(staged_snapshot_review());
+
+        press_command_key(&mut app, &ctx, egui::Key::Num1);
+        assert_eq!(
+            app.current_tab,
+            NavTab::HealthDoctor,
+            "a tab shortcut must not switch views under the review"
+        );
+
+        // Positive control: with the review closed the same shortcut works.
+        app.review_modal.staged = None;
+        press_command_key(&mut app, &ctx, egui::Key::Num1);
+        assert_eq!(app.current_tab, NavTab::SmartClean);
+    }
+
+    #[test]
+    fn a_new_scan_closes_the_open_review_of_its_own_scope_only() {
+        let mut app = MacMaidGuiApp::new();
+        app.review_modal.staged = Some(staged_snapshot_review());
+        app.invalidate_reviews_for("duplicates");
+        assert!(
+            app.review_modal.staged.is_some(),
+            "another scope's scan leaves the review alone"
+        );
+        app.invalidate_reviews_for("snapshots");
+        assert!(
+            app.review_modal.staged.is_none(),
+            "a rescan of the reviewed scope closes the review"
+        );
+    }
+
+    #[test]
+    fn a_finished_operation_clears_the_selection_of_its_scope() {
+        let mut app = MacMaidGuiApp::new();
+        app.duplicates_state
+            .selected_paths
+            .insert("/Users/fixture/Downloads/a.bin".into());
+        app.downloads_state
+            .selected_paths
+            .insert("/Users/fixture/Downloads/b.dmg".into());
+        app.clear_selection_for_scope("duplicates");
+        assert!(app.duplicates_state.selected_paths.is_empty());
+        assert_eq!(app.downloads_state.selected_paths.len(), 1);
+    }
+
+    #[test]
+    fn a_run_that_changed_nothing_is_not_announced_as_completed() {
+        let report = |failed: usize, skipped: usize, processed: u64| OperationReport {
+            scope: "browser".into(),
+            failed,
+            skipped,
+            processed_bytes: processed,
+            ..OperationReport::default()
+        };
+        assert_eq!(
+            operation_headline(&report(0, 0, 10)),
+            "Operation completed."
+        );
+        assert_eq!(operation_headline(&report(0, 2, 0)), "Nothing was changed.");
+        assert_eq!(
+            operation_headline(&report(1, 0, 10)),
+            "Operation finished with problems."
+        );
+    }
+
+    #[test]
+    fn staging_is_refused_while_the_list_is_being_rescanned() {
+        let mut app = MacMaidGuiApp::new();
+        assert!(app.refuse_while_scanning(true));
+        assert!(app.global_status.as_ref().is_some_and(|(_, error)| *error));
+        assert!(app.review_modal.staged.is_none());
+        assert!(!app.refuse_while_scanning(false));
     }
 }

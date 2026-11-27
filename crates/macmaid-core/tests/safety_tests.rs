@@ -33,8 +33,11 @@ fn test_hard_blocked_roots() {
         "/Applications",
         "/Users",
     ] {
-        let res = safety.validate_deletion_path(blocked);
-        assert!(res.is_err(), "Expected {} to be blocked", blocked);
+        // The hard block itself must refuse these roots, not the later allowlist check.
+        match safety.validate_deletion_path(blocked) {
+            Err(PathSafetyError::ProtectedPath(path)) => assert_eq!(path, PathBuf::from(blocked)),
+            other => panic!("Expected {blocked} to be hard-blocked, got {other:?}"),
+        }
     }
 }
 

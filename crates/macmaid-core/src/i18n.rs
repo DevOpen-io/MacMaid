@@ -479,6 +479,172 @@ static TRANSLATIONS_TR: std::sync::LazyLock<HashMap<&'static str, &'static str>>
         ] {
             m.insert(en, tr);
         }
+        // Safety review: plan impacts, opt-ins, item reasons and operation results
+        for (en, tr) in [
+            ("more in History", "tanesi İşlem Geçmişi'nde"),
+            ("Operation finished with problems.", "İşlem sorunlarla tamamlandı."),
+            ("Nothing was changed.", "Hiçbir şey değiştirilmedi."),
+            (
+                "Wait for the scan to finish before reviewing.",
+                "İncelemeden önce taramanın bitmesini bekleyin.",
+            ),
+            (
+                "Only MacMaid release pages on github.com are opened.",
+                "Yalnızca github.com üzerindeki MacMaid sürüm sayfaları açılır.",
+            ),
+            (
+                "Verified copies (same name and content)",
+                "Doğrulanmış kopyalar (aynı ad ve içerik)",
+            ),
+            ("Mixed", "Karışık"),
+            ("permanent", "kalıcı"),
+            ("Restore from Trash", "Çöp Kutusundan Geri Yükle"),
+            (
+                "I authorize moving my selected personal files to the Trash.",
+                "Seçtiğim kişisel dosyaların Çöp Kutusuna taşınmasına izin veriyorum.",
+            ),
+            (
+                "I understand the selected items are deleted permanently and cannot be restored.",
+                "Seçilen öğelerin kalıcı olarak silineceğini ve geri getirilemeyeceğini anlıyorum.",
+            ),
+            (
+                "I understand SIGKILL stops the process immediately and its unsaved work is lost.",
+                "SIGKILL'in işlemi hemen durduracağını ve kaydedilmemiş çalışmanın kaybolacağını anlıyorum.",
+            ),
+            (
+                "I understand thinning removes local Time Machine restore points.",
+                "İnceltmenin yerel Time Machine geri yükleme noktalarını sileceğini anlıyorum.",
+            ),
+            (
+                "Only the exact reviewed cleanup actions below will be requested.",
+                "Yalnızca aşağıda incelenen temizlik işlemleri istenecek.",
+            ),
+            (
+                "The listed Trash items are deleted permanently. Items moved to Trash later are not touched.",
+                "Listelenen Çöp Kutusu öğeleri kalıcı olarak silinir. Çöp Kutusuna daha sonra taşınan öğelere dokunulmaz.",
+            ),
+            (
+                "The app must be closed. User-data components require explicit opt-in.",
+                "Uygulama kapalı olmalı. Kullanıcı verisi bileşenleri açık onay gerektirir.",
+            ),
+            (
+                "Project source is never touched; only proven generated artifacts move to Trash.",
+                "Proje kaynağına asla dokunulmaz; yalnızca üretildiği kanıtlanan çıktılar Çöp Kutusuna taşınır.",
+            ),
+            (
+                "Manager-safe cache deletion; tool binaries and runtimes will not be deleted.",
+                "Yöneticiye uygun önbellek silme; araç ikili dosyaları ve çalışma ortamları silinmez.",
+            ),
+            (
+                "SIGKILL immediately halts process execution. Unsaved work may be lost.",
+                "SIGKILL işlemi hemen durdurur. Kaydedilmemiş çalışma kaybolabilir.",
+            ),
+            (
+                "SIGTERM requests graceful process shutdown. Applications may lose unsaved work.",
+                "SIGTERM işlemden düzgünce kapanmasını ister. Uygulamalar kaydedilmemiş çalışmayı kaybedebilir.",
+            ),
+            (
+                "Selected files will move to ~/.Trash. Trash remains recoverable until emptied.",
+                "Seçilen dosyalar ~/.Trash klasörüne taşınır. Çöp Kutusu boşaltılana kadar geri alınabilir.",
+            ),
+            (
+                "Selected copies move to ~/.Trash. Before each move MacMaid re-reads the file and a kept copy and stops if they are no longer identical. With iCloud Desktop & Documents, a trashed copy is also removed from iCloud.",
+                "Seçilen kopyalar ~/.Trash klasörüne taşınır. Her taşımadan önce MacMaid dosyayı ve tutulan kopyayı yeniden okur; artık aynı değillerse durur. iCloud Masaüstü ve Belgeler açıksa Çöp Kutusuna taşınan kopya iCloud'dan da kaldırılır.",
+            ),
+            (
+                "Selected downloads will move to ~/.Trash.",
+                "Seçilen indirmeler ~/.Trash klasörüne taşınır.",
+            ),
+            (
+                "The item moves back to its original location. An existing file there is never replaced.",
+                "Öğe özgün konumuna geri taşınır. Orada var olan bir dosyanın üzerine asla yazılmaz.",
+            ),
+            (
+                "Apple normally manages local snapshots automatically. Use this only for an immediate space need; local recovery snapshots may be removed, while backup-disk history is not selected.",
+                "Apple yerel anlık görüntüleri normalde kendisi yönetir. Bunu yalnızca acil yer ihtiyacında kullanın; yerel kurtarma anlık görüntüleri silinebilir, yedek diskindeki geçmiş seçilmez.",
+            ),
+            (
+                "Only disposable browser caches are removed. Cookies, sessions and site data stay untouched.",
+                "Yalnızca atılabilir tarayıcı önbellekleri silinir. Çerezler, oturumlar ve site verileri olduğu gibi kalır.",
+            ),
+            ("User application cache", "Kullanıcı uygulama önbelleği"),
+            ("Application and system log file", "Uygulama ve sistem günlük dosyası"),
+            ("Crash logs and diagnostic dumps", "Çökme günlükleri ve tanılama dökümleri"),
+            (
+                "Window state and saved application data",
+                "Pencere durumu ve kaydedilmiş uygulama verisi",
+            ),
+            (
+                "Disposable browser cache; cookies, sessions and site data are excluded",
+                "Atılabilir tarayıcı önbelleği; çerezler, oturumlar ve site verileri hariç",
+            ),
+            (
+                "Disposable browser cache; site data is excluded",
+                "Atılabilir tarayıcı önbelleği; site verileri hariç",
+            ),
+            (
+                "Older installer image (reversible Trash move)",
+                "Eski yükleyici kalıbı (geri alınabilir Çöp Kutusu taşıması)",
+            ),
+            (
+                "Permanently deletes the items in Trash; each item is listed for review",
+                "Çöp Kutusundaki öğeleri kalıcı olarak siler; her öğe inceleme için listelenir",
+            ),
+            ("Item in Trash; deleted permanently", "Çöp Kutusundaki öğe; kalıcı olarak silinir"),
+            ("System temporary directory item", "Sistem geçici klasörü öğesi"),
+            (
+                "Removes stale lockfiles and outdated downloads through Homebrew",
+                "Homebrew ile eski kilit dosyalarını ve eskimiş indirmeleri kaldırır",
+            ),
+            ("Reviewed application bundle", "İncelenen uygulama paketi"),
+            ("Exact bundle-ID-derived component", "Paket kimliğinden türetilmiş bileşen"),
+            ("User-selected disk analyzer item", "Disk haritasında seçilen öğe"),
+            (
+                "Redundant duplicate copy; a byte-identical copy is verified to remain",
+                "Fazla kopya; bayt bayt aynı bir kopyanın kaldığı doğrulanır",
+            ),
+            (
+                "User-selected large/old file candidate",
+                "Seçilen büyük/eski dosya adayı",
+            ),
+            (
+                "Categorized download item (installer, archive, stale partial download or verified copy)",
+                "Sınıflandırılmış indirme (yükleyici, arşiv, eski yarım indirme veya doğrulanmış kopya)",
+            ),
+            (
+                "Time Machine chooses reclaimable local APFS snapshots",
+                "Time Machine geri kazanılabilir yerel APFS anlık görüntülerini seçer",
+            ),
+            (
+                "Build artifacts, intermediate files, and module indexes",
+                "Derleme çıktıları, ara dosyalar ve modül dizinleri",
+            ),
+            (
+                "Symbols for previously connected iOS devices; needed to symbolicate their crash logs and re-copied when a device reconnects",
+                "Daha önce bağlanan iOS aygıtlarının sembolleri; çökme günlüklerini çözmek için gerekir ve aygıt yeniden bağlanınca tekrar kopyalanır",
+            ),
+            ("iOS Simulator assets and runtime caches", "iOS Simulator varlıkları ve çalışma önbellekleri"),
+            ("Downloaded .crate archive packages", "İndirilmiş .crate arşiv paketleri"),
+            ("Cloned git dependencies for Cargo projects", "Cargo projeleri için klonlanmış git bağımlılıkları"),
+            ("Global tarball download cache for npm", "npm için genel tarball indirme önbelleği"),
+            ("Bun package install cache", "Bun paket kurulum önbelleği"),
+            ("Python wheel and source download cache", "Python wheel ve kaynak indirme önbelleği"),
+            (
+                "Poetry package metadata cache; virtual environments are kept",
+                "Poetry paket üstveri önbelleği; sanal ortamlar korunur",
+            ),
+            (
+                "Downloaded Poetry wheels and sdists; virtual environments are kept",
+                "İndirilmiş Poetry wheel ve sdist dosyaları; sanal ortamlar korunur",
+            ),
+            (
+                "Downloaded dependencies and transform caches for Gradle",
+                "Gradle için indirilmiş bağımlılıklar ve dönüşüm önbellekleri",
+            ),
+        ] {
+            m.insert(en, tr);
+        }
+
         m
     });
 

@@ -67,6 +67,12 @@ impl SnapshotManager {
             return Err("MacMaid must run as your normal user, never with sudo/root".into());
         }
 
+        // Like every other destructive route, thinning only starts when its audit record can be
+        // written.
+        cleaner
+            .logger
+            .ensure_audit_safe()
+            .map_err(|error| error.to_string())?;
         let free_space = FreeSpaceProbe::capture([Some(Path::new("/"))]);
         let requested_str = bytes_to_free.to_string();
         let command_args = ["thinlocalsnapshots", "/", &requested_str, "4"];

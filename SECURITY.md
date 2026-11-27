@@ -38,9 +38,14 @@ The following are never generic deletion targets:
 - `/bin`, `/sbin`, `/usr`, `/etc`, `/var`, `/private`
 - the current user's home directory itself
 - `~/Desktop`, `~/Documents`, `~/Downloads`, `~/Library`, `~/Applications` as whole directories
-- `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.kube`, `~/.docker`, `~/.azure`, `~/.gcloud`, `~/.terraform.d`, `~/.password-store`, `~/.local/share/keyrings`, `~/.1password`, `~/.bitwarden`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`, `~/.git-credentials`, `~/.vault-token`
+- `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/.kube`, `~/.docker`, `~/.azure`, `~/.gcloud`, `~/.terraform.d`, `~/.password-store`, `~/.local/share`, `~/.1password`, `~/.bitwarden`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`, `~/.git-credentials`, `~/.gitconfig`, `~/.vault-token`
+- shell history and profiles (`~/.zsh_history`, `~/.bash_history`, `~/.zshrc`, `~/.bashrc`, `~/.bash_profile`, `~/.profile`), `~/.android` (debug keystore), Cargo, Gradle and Maven credentials
+- wallet, VM and model stores: `~/.electrum`, `~/.bitcoin`, `~/.ethereum`, `~/.monero`, `~/.lima`, `~/.colima`, `~/.orbstack`, `~/.minikube`, `~/.ollama`
 - `~/.config/macmaid` and `~/Library/Logs/MacMaid`
-- arbitrary Application Support, Preferences, Containers, `.app`, `.photoslibrary`, `.photolibrary`, `.musiclibrary`, `.tvlibrary`, `.bundle`, `.framework`, `.keychain`, `.keychain-db`, credentials or system databases
+- arbitrary Application Support, Preferences, Containers, credentials or system databases
+- packages and managed libraries, and anything inside them: `.app`, photo/music/TV/Aperture/iMovie libraries, `.fcpbundle`, `.logicx`, `.band`, Lightroom data, `.bundle`, `.framework`, `.plugin`, `.kext`, keychains, `.sparsebundle`, `.sparseimage`, `.backupbundle`, `.pvm`, `.vmwarevm`, `.utm`, `.vbox`, Xcode archives/projects/workspaces/playgrounds, `.rtfd`, Pages/Numbers/Keynote packages, DEVONthink and Scrivener packages, "Photo Booth Library" and "VirtualBox VMs"
+
+Protection comparisons ignore letter case (APFS is case-insensitive). Allow-root matching stays exact, so a differently cased spelling can only be refused, never admitted. An ancestor that cannot be inspected (for example a permission error) fails closed.
 - browser cookies, sessions, history, IndexedDB, local storage, logins and other persistent site data
 - iCloud dataless placeholders and non-UTF-8 or dangling-symlink paths
 
@@ -53,9 +58,12 @@ Additional rules:
 - Application removal is refused while no supported route proves which package manager owns a bundle.
 - Application bundles and their bundle-ID-derived components stay read-only in the App Uninstaller.
 - User data is never removed with an application.
-- Project artifacts need a known name **and** a project marker at execution time.
-- Developer cache sections must still match a current recognized section at execution time.
-- Duplicate cleanup requires at least one surviving copy in every group.
+- Project artifacts need a known name **and** a project marker at execution time; `build/` and `dist/` additionally need evidence that the owning tool generated them.
+- Developer cache sections must still match a current recognized section at execution time. Poetry virtual environments are never part of a section.
+- Every Smart Clean item is revalidated against the rule of the scanner that produced it, at staging and again at execution. `brew cleanup` from `/opt/homebrew/bin` or `/usr/local/bin` is the only command it can run.
+- Emptying the Trash lists each Trash entry in the review and deletes only those entries. It is refused in any batch that also moves items to the Trash, and `~/.Trash` is never emptied wholesale.
+- Duplicate cleanup requires at least one surviving copy in every group. Right before any move the selected copies and a kept copy are re-hashed; the kept copy must be a regular, non-symlinked file on a different inode with the group's size and hash.
+- Duplicate, Large Files, Downloads and analyzer moves are user-file operations and need an explicit opt-in.
 - Browser cleanup accepts only exact disposable-cache paths discovered by the inspector.
 
 ## Process safety
@@ -74,11 +82,11 @@ Additional rules:
 
 ## Snapshot safety
 
-Time Machine thinning is a separate high-risk command. It requires explicit review and an additional opt-in. MacMaid does not delete APFS snapshot files directly and does not claim requested bytes as reclaimed; it records the observed filesystem free-space delta separately.
+Time Machine thinning is a separate high-risk command. It requires explicit review and an additional opt-in, and it does not start unless its audit record can be written. MacMaid does not delete APFS snapshot files directly and does not claim requested bytes as reclaimed; it records the observed filesystem free-space delta separately.
 
 ## Recovery
 
-Restore accepts only a user-owned item currently inside `~/.Trash`. The destination must be below the current user's home, have an existing user-owned parent, contain no symlinked ancestor and not already exist. Restore uses exclusive rename and verifies inode identity.
+Restore is staged and reviewed like any other operation. It accepts only a user-owned item currently inside `~/.Trash` whose device and inode match the ones recorded when MacMaid moved it there (records written before identities were recorded are accepted as before). The destination must be below the current user's home, have an existing user-owned parent, contain no symlinked ancestor and not already exist. Restore uses exclusive rename and verifies inode identity.
 
 ## Audit logging
 

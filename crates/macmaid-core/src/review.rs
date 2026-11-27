@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -11,10 +11,43 @@ use uuid::Uuid;
 use crate::apps::{AppComponent, InstalledApplication};
 use crate::developer::DeveloperSection;
 use crate::memory::ProcessInfo;
-use crate::models::{ActionType, CleanupItem, RiskLevel};
+use crate::models::{ActionType, CleanupCategory, CleanupItem, RiskLevel};
 use crate::purge::ProjectArtifact;
 
 pub const DEFAULT_MAX_TOKEN_AGE_SECS: u64 = 300; // 5 minutes
+
+/// Whether a reviewed action can be undone from the Trash.
+///
+/// The review modal decides its recovery wording from this value, never from the display text of
+/// an action, so a new or renamed action cannot be presented as recoverable by accident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Reversibility {
+    /// The item moves to `~/.Trash` and can be put back until the Trash is emptied.
+    Recoverable,
+    /// The item is deleted, a process is signalled or a tool removes data; nothing can be undone.
+    Permanent,
+}
+
+/// How much of a plan can be undone, computed from every item rather than from any one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoverySummary {
+    AllRecoverable,
+    Mixed { permanent: usize },
+    AllPermanent,
+}
+
+/// Opt-in sentences a plan may require. They are catalog keys rendered through `translate()`.
+pub const OPT_IN_USER_DATA: &str =
+    "I explicitly authorize deletion of the selected user data and preferences.";
+pub const OPT_IN_USER_FILES_TO_TRASH: &str =
+    "I authorize moving my selected personal files to the Trash.";
+pub const OPT_IN_PERMANENT_DELETE: &str =
+    "I understand the selected items are deleted permanently and cannot be restored.";
+pub const OPT_IN_FORCE_KILL: &str =
+    "I understand SIGKILL stops the process immediately and its unsaved work is lost.";
+pub const OPT_IN_SNAPSHOTS: &str =
+    "I understand thinning removes local Time Machine restore points.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +56,7 @@ pub struct ReviewItem {
     pub label: String,
     pub target: String,
     pub action: String,
+    pub reversibility: Reversibility,
     pub risk: String,
     pub reason: String,
     pub estimated_bytes: u64,
@@ -41,6 +75,8 @@ pub struct ReviewPlan {
     pub estimate_note: String,
     pub total_bytes: u64,
     pub requires_extra_opt_in: bool,
+    /// The sentence the user confirms when `requires_extra_opt_in` is set.
+    pub opt_in_label: String,
 }
 
 impl ReviewPlan {
@@ -53,6 +89,7 @@ impl ReviewPlan {
             items: &'a [ReviewItem],
             total_bytes: u64,
             requires_extra_opt_in: bool,
+            opt_in_label: &'a str,
         }
         let canonical = Canonical {
             scope: &self.scope,
@@ -60,10 +97,37 @@ impl ReviewPlan {
             items: &self.items,
             total_bytes: self.total_bytes,
             requires_extra_opt_in: self.requires_extra_opt_in,
+            opt_in_label: &self.opt_in_label,
         };
         let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
         let hash = Sha256::digest(&bytes);
         format!("{:x}", hash)
+    }
+
+    /// Whether every item, some items or no item of this plan can be undone from the Trash.
+    pub fn recovery_summary(&self) -> RecoverySummary {
+        let permanent = self
+            .items
+            .iter()
+            .filter(|item| item.reversibility == Reversibility::Permanent)
+            .count();
+        if permanent == 0 {
+            RecoverySummary::AllRecoverable
+        } else if permanent == self.items.len() {
+            RecoverySummary::AllPermanent
+        } else {
+            RecoverySummary::Mixed { permanent }
+        }
+    }
+}
+
+fn reversibility_of(kind: ActionType) -> Reversibility {
+    match kind {
+        ActionType::MoveToTrash => Reversibility::Recoverable,
+        ActionType::RemovePath
+        | ActionType::RemoveChildren
+        | ActionType::Command
+        | ActionType::ManualCacheFallback => Reversibility::Permanent,
     }
 }
 
@@ -75,6 +139,8 @@ pub fn cleanup_plan(title: &str, items: &[CleanupItem]) -> ReviewPlan {
     let mut review_items = Vec::with_capacity(items.len());
     let mut total_bytes = 0u64;
     let mut requires_extra = false;
+    let mut has_user_data = false;
+    let mut empties_trash = false;
 
     for item in items {
         total_bytes += item.estimated_bytes;
@@ -85,7 +151,12 @@ pub fn cleanup_plan(title: &str, items: &[CleanupItem]) -> ReviewPlan {
             RiskLevel::ManualOnly => "MANUAL",
         };
         let is_user_data = item.risk == RiskLevel::ManualOnly;
+        has_user_data |= is_user_data;
         if is_user_data || item.risk == RiskLevel::Aggressive {
+            requires_extra = true;
+        }
+        if item.category == CleanupCategory::Trash && item.action.kind != ActionType::MoveToTrash {
+            empties_trash = true;
             requires_extra = true;
         }
 
@@ -110,6 +181,7 @@ pub fn cleanup_plan(title: &str, items: &[CleanupItem]) -> ReviewPlan {
             label: item.label.clone(),
             target,
             action: action_str.to_string(),
+            reversibility: reversibility_of(item.action.kind),
             risk: risk_str.to_string(),
             reason: item.reason.clone(),
             estimated_bytes: item.estimated_bytes,
@@ -118,14 +190,25 @@ pub fn cleanup_plan(title: &str, items: &[CleanupItem]) -> ReviewPlan {
         });
     }
 
+    let opt_in_label = if has_user_data {
+        OPT_IN_USER_DATA
+    } else {
+        OPT_IN_PERMANENT_DELETE
+    };
     ReviewPlan {
         scope: "clean".into(),
         title: title.into(),
         items: review_items,
-        impact: "Only the exact reviewed cleanup actions below will be requested.".into(),
+        impact: if empties_trash {
+            "The listed Trash items are deleted permanently. Items moved to Trash later are not touched."
+        } else {
+            "Only the exact reviewed cleanup actions below will be requested."
+        }
+        .into(),
         estimate_note: "Estimated scan size is not guaranteed reclaimed disk space on APFS.".into(),
         total_bytes,
         requires_extra_opt_in: requires_extra,
+        opt_in_label: opt_in_label.into(),
     }
 }
 
@@ -144,6 +227,11 @@ pub fn application_plan(app: &InstalledApplication, components: &[AppComponent])
             "Homebrew Cask uninstall".into()
         } else {
             "Move to Trash (recoverable)".into()
+        },
+        reversibility: if is_cask {
+            Reversibility::Permanent
+        } else {
+            Reversibility::Recoverable
         },
         risk: "AGGRESSIVE".into(),
         reason: "Reviewed application bundle".into(),
@@ -164,6 +252,7 @@ pub fn application_plan(app: &InstalledApplication, components: &[AppComponent])
             label: comp.label.clone(),
             target: comp.path.clone(),
             action: "Move to Trash (recoverable)".into(),
+            reversibility: Reversibility::Recoverable,
             risk: if is_user_data {
                 "AGGRESSIVE".into()
             } else {
@@ -184,6 +273,7 @@ pub fn application_plan(app: &InstalledApplication, components: &[AppComponent])
         estimate_note: "Application bundle and selected leftovers will move to ~/.Trash.".into(),
         total_bytes,
         requires_extra_opt_in,
+        opt_in_label: OPT_IN_USER_DATA.into(),
     }
 }
 
@@ -198,6 +288,7 @@ pub fn purge_plan(artifacts: &[ProjectArtifact]) -> ReviewPlan {
             label: format!("{} · {}", art.project_name, art.name),
             target: art.path.clone(),
             action: "Move to Trash (recoverable)".into(),
+            reversibility: Reversibility::Recoverable,
             risk: "MODERATE".into(),
             reason: format!("Rebuildable {} project artifact", art.artifact_type),
             estimated_bytes: art.bytes,
@@ -215,15 +306,16 @@ pub fn purge_plan(artifacts: &[ProjectArtifact]) -> ReviewPlan {
         estimate_note: "Rebuildable output will be moved safely to Trash.".into(),
         total_bytes,
         requires_extra_opt_in: false,
+        opt_in_label: String::new(),
     }
 }
 
 pub fn developer_plan(section: &DeveloperSection) -> ReviewPlan {
     let target = section.path.clone().unwrap_or_else(|| section.name.clone());
-    let action_str = match section.action_type.as_str() {
-        "delete_children" => "Clean directory contents",
-        "command" => "Owning manager command",
-        _ => "Move to Trash (recoverable)",
+    let (action_str, reversibility) = match section.action_type.as_str() {
+        "delete_children" => ("Permanent delete contents", Reversibility::Permanent),
+        "command" => ("Owning manager command", Reversibility::Permanent),
+        _ => ("Move to Trash (recoverable)", Reversibility::Recoverable),
     };
 
     let item = ReviewItem {
@@ -231,6 +323,7 @@ pub fn developer_plan(section: &DeveloperSection) -> ReviewPlan {
         label: section.name.clone(),
         target,
         action: action_str.into(),
+        reversibility,
         risk: "MODERATE".into(),
         reason: section.description.clone(),
         estimated_bytes: section.bytes,
@@ -247,6 +340,7 @@ pub fn developer_plan(section: &DeveloperSection) -> ReviewPlan {
         estimate_note: "Developer caches will be reclaimed.".into(),
         total_bytes: section.bytes,
         requires_extra_opt_in: false,
+        opt_in_label: String::new(),
     }
 }
 
@@ -261,6 +355,7 @@ pub fn process_plan(proc: &ProcessInfo, force: bool) -> ReviewPlan {
         label: format!("Process: {} (PID {})", proc.name, proc.pid),
         target: proc.executable.clone(),
         action: action_str.into(),
+        reversibility: Reversibility::Permanent,
         risk: if force {
             "AGGRESSIVE".into()
         } else {
@@ -288,128 +383,154 @@ pub fn process_plan(proc: &ProcessInfo, force: bool) -> ReviewPlan {
         estimate_note: "Process termination authorization is single-use and PID-bound.".into(),
         total_bytes: proc.rss_bytes,
         requires_extra_opt_in: force,
+        opt_in_label: if force {
+            OPT_IN_FORCE_KILL.into()
+        } else {
+            String::new()
+        },
     }
 }
 
-pub fn analyzer_trash_plan(paths: &[PathBuf], estimated_bytes: u64) -> ReviewPlan {
-    let items = paths
+/// One file or folder a Trash plan moves, with the size measured when it was staged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashPlanEntry {
+    pub path: PathBuf,
+    pub bytes: u64,
+}
+
+fn trash_items(
+    entries: &[TrashPlanEntry],
+    risk: &str,
+    reason: &str,
+    user_data: bool,
+) -> Vec<ReviewItem> {
+    let mut items: Vec<ReviewItem> = entries
         .iter()
-        .map(|p| ReviewItem {
-            key: p.to_string_lossy().to_string(),
-            label: p
+        .map(|entry| ReviewItem {
+            key: entry.path.to_string_lossy().to_string(),
+            label: entry
+                .path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| p.to_string_lossy().to_string()),
-            target: p.to_string_lossy().to_string(),
+                .unwrap_or_else(|| entry.path.to_string_lossy().to_string()),
+            target: entry.path.to_string_lossy().to_string(),
             action: "Move to Trash (recoverable)".into(),
-            risk: "AGGRESSIVE".into(),
-            reason: "User-selected disk analyzer item".into(),
-            estimated_bytes: 0,
+            reversibility: Reversibility::Recoverable,
+            risk: risk.into(),
+            reason: reason.into(),
+            estimated_bytes: entry.bytes,
             requires_app_closed: None,
-            user_data: true,
+            user_data,
         })
         .collect();
+    // Selections come from hash sets; a stable order keeps the review readable and the
+    // fingerprint independent of set iteration order.
+    items.sort_by(|a, b| a.target.cmp(&b.target));
+    items
+}
 
+pub fn analyzer_trash_plan(entries: &[TrashPlanEntry], estimated_bytes: u64) -> ReviewPlan {
     ReviewPlan {
         scope: "analyzer".into(),
         title: "Move Selection to Trash".into(),
-        items,
+        items: trash_items(
+            entries,
+            "AGGRESSIVE",
+            "User-selected disk analyzer item",
+            true,
+        ),
         impact: "Selected files will move to ~/.Trash. Trash remains recoverable until emptied."
             .into(),
         estimate_note: "User files and folders are moved to Trash.".into(),
         total_bytes: estimated_bytes,
         requires_extra_opt_in: true,
+        opt_in_label: OPT_IN_USER_FILES_TO_TRASH.into(),
     }
 }
 
-pub fn duplicate_trash_plan(paths: &[PathBuf], estimated_bytes: u64) -> ReviewPlan {
-    let items = paths
-        .iter()
-        .map(|p| ReviewItem {
-            key: p.to_string_lossy().to_string(),
-            label: p
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| p.to_string_lossy().to_string()),
-            target: p.to_string_lossy().to_string(),
-            action: "Move to Trash (recoverable)".into(),
-            risk: "SAFE".into(),
-            reason: "Redundant duplicate copy (at least one copy preserved)".into(),
-            estimated_bytes: 0,
-            requires_app_closed: None,
-            user_data: false,
-        })
-        .collect();
-
+pub fn duplicate_trash_plan(entries: &[TrashPlanEntry], estimated_bytes: u64) -> ReviewPlan {
     ReviewPlan {
         scope: "duplicates".into(),
         title: "Clean Duplicate Files".into(),
-        items,
-        impact: "Selected duplicate copies will move to ~/.Trash. Master copy is retained.".into(),
-        estimate_note: "Recoverable from ~/.Trash.".into(),
+        items: trash_items(
+            entries,
+            "MODERATE",
+            "Redundant duplicate copy; a byte-identical copy is verified to remain",
+            true,
+        ),
+        impact: "Selected copies move to ~/.Trash. Before each move MacMaid re-reads the file and a kept copy and stops if they are no longer identical. With iCloud Desktop & Documents, a trashed copy is also removed from iCloud.".into(),
+        estimate_note: "Recoverable from ~/.Trash. Cloned (APFS) copies may free less space than shown.".into(),
         total_bytes: estimated_bytes,
-        requires_extra_opt_in: false,
+        requires_extra_opt_in: true,
+        opt_in_label: OPT_IN_USER_FILES_TO_TRASH.into(),
     }
 }
 
-pub fn large_files_trash_plan(paths: &[PathBuf], estimated_bytes: u64) -> ReviewPlan {
-    let items = paths
-        .iter()
-        .map(|p| ReviewItem {
-            key: p.to_string_lossy().to_string(),
-            label: p
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| p.to_string_lossy().to_string()),
-            target: p.to_string_lossy().to_string(),
-            action: "Move to Trash (recoverable)".into(),
-            risk: "MODERATE".into(),
-            reason: "User-selected large/old file candidate".into(),
-            estimated_bytes: 0,
-            requires_app_closed: None,
-            user_data: true,
-        })
-        .collect();
-
+pub fn large_files_trash_plan(entries: &[TrashPlanEntry], estimated_bytes: u64) -> ReviewPlan {
     ReviewPlan {
         scope: "large-files".into(),
         title: "Move Large & Old Files to Trash".into(),
-        items,
+        items: trash_items(
+            entries,
+            "MODERATE",
+            "User-selected large/old file candidate",
+            true,
+        ),
         impact: "Selected files will move to ~/.Trash. Trash remains recoverable until emptied."
             .into(),
         estimate_note: "Recoverable from ~/.Trash.".into(),
         total_bytes: estimated_bytes,
         requires_extra_opt_in: true,
+        opt_in_label: OPT_IN_USER_FILES_TO_TRASH.into(),
     }
 }
 
-pub fn downloads_trash_plan(paths: &[PathBuf], estimated_bytes: u64) -> ReviewPlan {
-    let items = paths
-        .iter()
-        .map(|p| ReviewItem {
-            key: p.to_string_lossy().to_string(),
-            label: p
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| p.to_string_lossy().to_string()),
-            target: p.to_string_lossy().to_string(),
-            action: "Move to Trash (recoverable)".into(),
-            risk: "SAFE".into(),
-            reason: "Categorized download item (installer/archive/incomplete)".into(),
-            estimated_bytes: 0,
-            requires_app_closed: None,
-            user_data: false,
-        })
-        .collect();
-
+pub fn downloads_trash_plan(entries: &[TrashPlanEntry], estimated_bytes: u64) -> ReviewPlan {
     ReviewPlan {
         scope: "downloads".into(),
         title: "Clean Categorized Downloads".into(),
-        items,
+        items: trash_items(
+            entries,
+            "MODERATE",
+            "Categorized download item (installer, archive, stale partial download or verified copy)",
+            true,
+        ),
         impact: "Selected downloads will move to ~/.Trash.".into(),
         estimate_note: "Recoverable from ~/.Trash.".into(),
         total_bytes: estimated_bytes,
+        requires_extra_opt_in: true,
+        opt_in_label: OPT_IN_USER_FILES_TO_TRASH.into(),
+    }
+}
+
+pub fn restore_plan(trash_path: &Path, original_path: &Path) -> ReviewPlan {
+    let item = ReviewItem {
+        key: trash_path.to_string_lossy().to_string(),
+        label: original_path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| original_path.to_string_lossy().to_string()),
+        target: original_path.to_string_lossy().to_string(),
+        action: "Restore from Trash".into(),
+        reversibility: Reversibility::Recoverable,
+        risk: "SAFE".into(),
+        reason: format!(
+            "Moves {} back to its original location",
+            trash_path.display()
+        ),
+        estimated_bytes: 0,
+        requires_app_closed: None,
+        user_data: false,
+    };
+    ReviewPlan {
+        scope: "restore".into(),
+        title: "Restore from Trash".into(),
+        items: vec![item],
+        impact: "The item moves back to its original location. An existing file there is never replaced.".into(),
+        estimate_note: "Only the exact item MacMaid moved to Trash is restored.".into(),
+        total_bytes: 0,
         requires_extra_opt_in: false,
+        opt_in_label: String::new(),
     }
 }
 
@@ -420,6 +541,7 @@ pub fn snapshot_plan(target_gb: u64) -> ReviewPlan {
         label: "Thin local Time Machine snapshots".into(),
         target: format!("Reclaim target: {target_gb} GB"),
         action: "tmutil thinlocalsnapshots".into(),
+        reversibility: Reversibility::Permanent,
         risk: "AGGRESSIVE".into(),
         reason: "Time Machine chooses reclaimable local APFS snapshots".into(),
         estimated_bytes: target_bytes,
@@ -435,6 +557,7 @@ pub fn snapshot_plan(target_gb: u64) -> ReviewPlan {
         estimate_note: "Requested reclaim target is not a guarantee. Time Machine decides what is reclaimable; measured free-space change is recorded after the command.".into(),
         total_bytes: target_bytes,
         requires_extra_opt_in: true,
+        opt_in_label: OPT_IN_SNAPSHOTS.into(),
     }
 }
 
@@ -550,6 +673,7 @@ impl AuthorizationManager {
             "downloads",
             "snapshots",
             "browser",
+            "restore",
         ] {
             self.bump_generation(scope);
         }
@@ -605,15 +729,27 @@ impl AuthorizationManager {
         plan: &ReviewPlan,
         extra_opt_in: bool,
     ) -> Result<(), AuthorizationError> {
-        let parts: Vec<&str> = token.split(':').collect();
-        if parts.len() != 5 {
-            return Err(AuthorizationError::InvalidTokenFormat);
-        }
-
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        self.validate_and_consume_at(scope, token, plan, extra_opt_in, now)
+    }
+
+    /// [`Self::validate_and_consume`] with the clock passed in. Private, so only this module's
+    /// own tests can move time; the public API always uses the real clock.
+    fn validate_and_consume_at(
+        &self,
+        scope: &str,
+        token: &str,
+        plan: &ReviewPlan,
+        extra_opt_in: bool,
+        now: u64,
+    ) -> Result<(), AuthorizationError> {
+        let parts: Vec<&str> = token.split(':').collect();
+        if parts.len() != 5 {
+            return Err(AuthorizationError::InvalidTokenFormat);
+        }
 
         let timestamp: u64 = parts[0]
             .parse()
@@ -713,4 +849,58 @@ fn constant_time_eq_str(a: &str, b: &str) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod token_clock_tests {
+    use super::*;
+
+    fn plan() -> ReviewPlan {
+        restore_plan(
+            Path::new("/Users/x/.Trash/a.txt"),
+            Path::new("/Users/x/a.txt"),
+        )
+    }
+
+    fn now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
+    #[test]
+    fn a_token_older_than_the_maximum_age_is_refused_and_not_consumed() {
+        let manager = AuthorizationManager::new();
+        let plan = plan();
+        let token = manager.issue_token("restore", &plan);
+        let later = now() + DEFAULT_MAX_TOKEN_AGE_SECS + 2;
+
+        match manager.validate_and_consume_at("restore", &token, &plan, false, later) {
+            Err(AuthorizationError::ExpiredToken { max_age, .. }) => {
+                assert_eq!(max_age, DEFAULT_MAX_TOKEN_AGE_SECS)
+            }
+            other => panic!("an expired token must be refused, got {other:?}"),
+        }
+        // The refusal did not consume the token, and inside the window it is still accepted once.
+        manager
+            .validate_and_consume_at("restore", &token, &plan, false, now())
+            .expect("a fresh token is accepted");
+        assert_eq!(
+            manager.validate_and_consume_at("restore", &token, &plan, false, now()),
+            Err(AuthorizationError::TokenAlreadyConsumed)
+        );
+    }
+
+    #[test]
+    fn a_token_from_the_future_is_refused() {
+        let manager = AuthorizationManager::new();
+        let plan = plan();
+        let token = manager.issue_token("restore", &plan);
+        let earlier = now().saturating_sub(60);
+        assert_eq!(
+            manager.validate_and_consume_at("restore", &token, &plan, false, earlier),
+            Err(AuthorizationError::FutureToken)
+        );
+    }
 }
