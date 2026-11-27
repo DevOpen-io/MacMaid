@@ -2,8 +2,8 @@ use crate::icons::{icon, icon_badge, Icon};
 use crate::theme::ThemeMode;
 use crate::views::sidebar::NavTab;
 use crate::views::widgets::{
-    action_button, badge_pill, card_frame, metric_card, page_header_with_icon, segmented_bar,
-    selection_button, trailing_label,
+    badge_pill, card_frame, danger_gradient, gradient_button, metric_card, page_header_with_icon,
+    segmented_bar, selection_button, trailing_label,
 };
 use eframe::egui::{self, RichText};
 use macmaid_core::doctor::DiagnosticCheck;
@@ -218,17 +218,14 @@ pub fn render_doctor_view(
                         .size(14.5),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            !state.snapshots.is_empty(),
-                            action_button(
-                                theme,
-                                t("Thin Snapshots"),
-                                !state.snapshots.is_empty(),
-                                theme.danger(),
-                            ),
-                        )
-                        .clicked()
+                    if gradient_button(
+                        ui,
+                        theme,
+                        t("Thin Snapshots"),
+                        !state.snapshots.is_empty(),
+                        danger_gradient(theme),
+                    )
+                    .clicked()
                     {
                         action = DoctorAction::StageThinSnapshots(state.target_gb);
                     }

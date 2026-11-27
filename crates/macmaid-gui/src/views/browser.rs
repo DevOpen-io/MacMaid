@@ -3,8 +3,8 @@ use crate::scan_progress::ActiveScan;
 use crate::theme::ThemeMode;
 use crate::views::sidebar::NavTab;
 use crate::views::widgets::{
-    action_button, badge_pill, card_frame, page_header_with_icon, rich_empty_state,
-    safety_assurance_strip, scan_progress_indicator, segmented_bar,
+    badge_pill, card_frame, danger_gradient, gradient_button, page_header_with_icon,
+    rich_empty_state, safety_assurance_strip, scan_progress_indicator, segmented_bar,
 };
 use eframe::egui::{self, RichText};
 use macmaid_core::browser_storage::BrowserProfileReport;
@@ -106,9 +106,15 @@ pub fn render_browser_privacy_view(
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let can_clean = !state.selected_cache_paths.is_empty();
-                let clean =
-                    action_button(theme, t("Clean Browser Caches"), can_clean, theme.danger());
-                if ui.add_enabled(can_clean, clean).clicked() {
+                if gradient_button(
+                    ui,
+                    theme,
+                    t("Clean Browser Caches"),
+                    can_clean,
+                    danger_gradient(theme),
+                )
+                .clicked()
+                {
                     action = BrowserPrivacyAction::StageClean(
                         state
                             .selected_cache_paths

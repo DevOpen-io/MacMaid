@@ -453,7 +453,7 @@ static TRANSLATIONS_TR: std::sync::LazyLock<HashMap<&'static str, &'static str>>
             ("Ownership status", "Sahiplik durumu"),
             ("Manager-backed", "Paket yöneticisi doğrulandı"),
             ("Manual removal", "Manuel kaldırma"),
-            ("Size-First BLAKE3 Hashing", "Önce Boyut BLAKE3 Özeti"),
+            ("Size-First SHA-256 Hashing", "Önce Boyut, Sonra SHA-256 Özeti"),
             (
                 "Always Keeps At Least One Copy",
                 "Her Zaman En Az Bir Kopyayı Korur",
@@ -689,7 +689,7 @@ mod tests {
             "Source Code Untouched",
             "Protected macOS Services Locked",
             "Loading application components…",
-            "Size-First BLAKE3 Hashing",
+            "Size-First SHA-256 Hashing",
             "Restore to Original Path",
             "Appearance & Language",
         ] {

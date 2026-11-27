@@ -7,39 +7,63 @@ pub enum ThemeMode {
 }
 
 impl ThemeMode {
+    /// Solid window colour behind the painted backdrop (see `effects::paint_backdrop`).
     pub fn bg(&self) -> Color32 {
         match self {
-            Self::Dark => Color32::from_rgb(22, 24, 31),
-            Self::Light => Color32::from_rgb(243, 244, 248),
+            Self::Dark => Color32::from_rgb(12, 11, 28),
+            Self::Light => Color32::from_rgb(240, 240, 252),
         }
     }
 
+    /// Frosted sidebar laid over the backdrop.
     pub fn sidebar_bg(&self) -> Color32 {
         match self {
-            Self::Dark => Color32::from_rgb(17, 19, 25),
-            Self::Light => Color32::from_rgb(234, 236, 243),
+            Self::Dark => Color32::from_rgba_unmultiplied(6, 6, 18, 150),
+            Self::Light => Color32::from_rgba_unmultiplied(255, 255, 255, 150),
         }
     }
 
+    /// Glass card surface: translucent, so the module backdrop shows through.
     pub fn card_bg(&self) -> Color32 {
         match self {
-            Self::Dark => Color32::from_rgb(32, 35, 45),
-            Self::Light => Color32::from_rgb(255, 255, 255),
+            Self::Dark => Color32::from_rgba_unmultiplied(170, 160, 255, 7),
+            Self::Light => Color32::from_rgba_unmultiplied(255, 255, 255, 196),
         }
     }
 
     /// Secondary inset card surface for grouped controls, nested tiles, and disk widgets.
     pub fn elevated_bg(&self) -> Color32 {
         match self {
-            Self::Dark => Color32::from_rgb(41, 45, 58),
-            Self::Light => Color32::from_rgb(245, 246, 251),
+            Self::Dark => Color32::from_rgba_unmultiplied(170, 160, 255, 6),
+            Self::Light => Color32::from_rgba_unmultiplied(228, 228, 250, 200),
+        }
+    }
+
+    /// Opaque surface for popups and the review modal, which must stay readable over anything.
+    pub fn popup_bg(&self) -> Color32 {
+        match self {
+            Self::Dark => Color32::from_rgb(24, 21, 46),
+            Self::Light => Color32::from_rgb(252, 252, 255),
+        }
+    }
+
+    /// Soft drop shadow under glass cards.
+    pub fn card_shadow(&self) -> egui::Shadow {
+        egui::Shadow {
+            offset: [0, 6],
+            blur: 22,
+            spread: 0,
+            color: match self {
+                Self::Dark => Color32::from_black_alpha(70),
+                Self::Light => Color32::from_rgba_unmultiplied(70, 60, 140, 22),
+            },
         }
     }
 
     /// Subtle translucent pill surface for category chips and status metadata.
     pub fn surface_subtle(&self) -> Color32 {
         match self {
-            Self::Dark => Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+            Self::Dark => Color32::from_rgba_unmultiplied(200, 190, 255, 8),
             Self::Light => Color32::from_rgba_unmultiplied(15, 23, 42, 12),
         }
     }
@@ -57,7 +81,7 @@ impl ThemeMode {
     /// Subtle hover wash for borderless list rows.
     pub fn hover_fill(&self) -> Color32 {
         match self {
-            Self::Dark => Color32::from_rgba_unmultiplied(255, 255, 255, 12),
+            Self::Dark => Color32::from_rgba_unmultiplied(200, 190, 255, 7),
             Self::Light => Color32::from_rgba_unmultiplied(0, 0, 0, 9),
         }
     }
@@ -71,14 +95,14 @@ impl ThemeMode {
 
     pub fn text_secondary(&self) -> Color32 {
         match self {
-            Self::Dark => Color32::from_rgb(146, 151, 166),
+            Self::Dark => Color32::from_rgb(166, 162, 196),
             Self::Light => Color32::from_rgb(102, 107, 122),
         }
     }
 
     pub fn accent(&self) -> Color32 {
         match self {
-            Self::Dark => Color32::from_rgb(10, 132, 255),
+            Self::Dark => Color32::from_rgb(64, 146, 255),
             Self::Light => Color32::from_rgb(0, 122, 255),
         }
     }
@@ -137,11 +161,11 @@ impl ThemeMode {
     }
 
     pub fn corner_radius_md(&self) -> CornerRadius {
-        CornerRadius::same(10)
+        CornerRadius::same(14)
     }
 
     pub fn corner_radius_lg(&self) -> CornerRadius {
-        CornerRadius::same(14)
+        CornerRadius::same(18)
     }
 
     pub fn apply(&self, ctx: &egui::Context) {
@@ -150,7 +174,7 @@ impl ThemeMode {
             Self::Light => egui::Visuals::light(),
         };
         visuals.panel_fill = self.bg();
-        visuals.window_fill = self.card_bg();
+        visuals.window_fill = self.popup_bg();
         visuals.extreme_bg_color = self.sidebar_bg();
         visuals.faint_bg_color = self.elevated_bg();
         visuals.selection.bg_fill = self.accent().gamma_multiply(0.35);
@@ -162,9 +186,29 @@ impl ThemeMode {
         visuals.widgets.inactive.bg_stroke = Stroke::NONE;
         visuals.widgets.hovered.bg_stroke = Stroke::NONE;
         visuals.widgets.active.bg_stroke = Stroke::NONE;
-        visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
-        visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
-        visuals.widgets.active.corner_radius = CornerRadius::same(6);
+        // Default buttons, checkboxes and chips use tinted glass instead of egui's grey.
+        let (rest, hover, press) = match self {
+            Self::Dark => (
+                Color32::from_rgba_unmultiplied(200, 190, 255, 16),
+                Color32::from_rgba_unmultiplied(200, 190, 255, 30),
+                Color32::from_rgba_unmultiplied(200, 190, 255, 42),
+            ),
+            Self::Light => (
+                Color32::from_rgba_unmultiplied(110, 100, 210, 46),
+                Color32::from_rgba_unmultiplied(110, 100, 210, 70),
+                Color32::from_rgba_unmultiplied(110, 100, 210, 96),
+            ),
+        };
+        visuals.widgets.inactive.weak_bg_fill = rest;
+        visuals.widgets.inactive.bg_fill = rest;
+        visuals.widgets.hovered.weak_bg_fill = hover;
+        visuals.widgets.hovered.bg_fill = hover;
+        visuals.widgets.active.weak_bg_fill = press;
+        visuals.widgets.active.bg_fill = press;
+        visuals.widgets.inactive.fg_stroke.color = self.text_primary();
+        visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+        visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+        visuals.widgets.active.corner_radius = CornerRadius::same(8);
         ctx.set_visuals(visuals);
 
         let mut style = (*ctx.style()).clone();

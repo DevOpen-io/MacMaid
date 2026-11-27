@@ -388,6 +388,12 @@ impl eframe::App for CaptureApp {
         self.logo.ensure_loaded(ctx);
         let mut tab = self.tab;
         let mut theme = self.theme;
+        macmaid_gui::effects::paint_backdrop(
+            &ctx.layer_painter(egui::LayerId::background()),
+            ctx.screen_rect(),
+            &theme,
+            tab,
+        );
         egui::SidePanel::left("capture_sidebar")
             .resizable(false)
             .exact_width(SIDEBAR_WIDTH)
@@ -414,8 +420,8 @@ impl eframe::App for CaptureApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(theme.bg())
-                    .inner_margin(egui::Margin::symmetric(18, 16)),
+                    .fill(egui::Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin::symmetric(22, 18)),
             )
             .show(ctx, |ui| (self.render)(ui));
 

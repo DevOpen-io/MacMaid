@@ -4,12 +4,83 @@ use crate::theme::ThemeMode;
 use eframe::egui::{self, Color32, RichText};
 use macmaid_core::i18n::{translate, Language};
 
-/// Quiet card surface: soft fill and rounded corners, never an outline.
+/// Glass card surface: translucent fill over the backdrop, rounded corners and a soft shadow,
+/// never an outline.
 pub fn card_frame(theme: &ThemeMode, inner_margin: i8) -> egui::Frame {
     egui::Frame::NONE
         .fill(theme.card_bg())
         .corner_radius(theme.corner_radius_md())
+        .shadow(theme.card_shadow())
         .inner_margin(inner_margin)
+}
+
+/// A button filled with a glowing left-to-right gradient. Disabled, it falls back to the quiet
+/// [`action_button`] look so an unavailable action never looks inviting.
+pub fn gradient_button(
+    ui: &mut egui::Ui,
+    theme: &ThemeMode,
+    label: &str,
+    enabled: bool,
+    (start, end): (Color32, Color32),
+) -> egui::Response {
+    if !enabled {
+        return ui.add_enabled(false, action_button(theme, label, false, start));
+    }
+    // Reserve a slot below the button so the gradient is painted underneath its text.
+    let glow_slot = ui.painter().add(egui::Shape::Noop);
+    let fill_slot = ui.painter().add(egui::Shape::Noop);
+    let button = egui::Button::new(RichText::new(label).color(Color32::WHITE).strong())
+        .fill(Color32::TRANSPARENT)
+        .stroke(egui::Stroke::NONE)
+        .min_size(egui::vec2(0.0, 28.0));
+    let response = ui.add(button);
+    let rect = response.rect;
+    let lift = ui
+        .ctx()
+        .animate_bool_with_time(response.id.with("lift"), response.hovered(), 0.15);
+    let glow = egui::Shape::Vec(glow_shapes(rect, 9.0, start, 0.30 + 0.25 * lift));
+    ui.painter().set(glow_slot, glow);
+    let (left, right) = if response.is_pointer_button_down_on() {
+        (
+            crate::effects::lerp_color(start, Color32::BLACK, 0.15),
+            crate::effects::lerp_color(end, Color32::BLACK, 0.15),
+        )
+    } else {
+        (
+            crate::effects::lerp_color(start, Color32::WHITE, 0.10 * lift),
+            crate::effects::lerp_color(end, Color32::WHITE, 0.10 * lift),
+        )
+    };
+    ui.painter().set(
+        fill_slot,
+        crate::effects::gradient_rounded_rect_shape(rect, 9.0, left, right),
+    );
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+/// The layered translucent rectangles of a soft glow, as shapes for a reserved slot.
+fn glow_shapes(rect: egui::Rect, radius: f32, color: Color32, strength: f32) -> Vec<egui::Shape> {
+    const LAYERS: usize = 5;
+    (1..=LAYERS)
+        .rev()
+        .map(|layer| {
+            let t = layer as f32 / LAYERS as f32;
+            let grow = 1.5 + t * 8.0;
+            egui::Shape::rect_filled(
+                rect.expand(grow),
+                egui::CornerRadius::same((radius + grow).round() as u8),
+                color.gamma_multiply(strength * (1.0 - t) * 0.6),
+            )
+        })
+        .collect()
+}
+
+/// The two gradient colours of a destructive action.
+pub fn danger_gradient(theme: &ThemeMode) -> (Color32, Color32) {
+    (theme.danger(), theme.pink())
 }
 
 /// Compact card surface for rows nested inside a card.
@@ -59,8 +130,14 @@ pub fn page_header(
     let mut clicked = false;
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let button = action_button(theme, action_label, action_enabled, theme.accent());
-            clicked = ui.add_enabled(action_enabled, button).clicked();
+            clicked = gradient_button(
+                ui,
+                theme,
+                action_label,
+                action_enabled,
+                (theme.accent(), theme.indigo()),
+            )
+            .clicked();
             ui.add_space(12.0);
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.vertical(|ui| {
@@ -95,20 +172,35 @@ pub fn page_header_with_icon(
     action_label: &str,
     action_enabled: bool,
 ) -> bool {
-    let tint = tab.accent_color(theme);
+    let gradient = crate::effects::module_gradient(tab, theme);
     let mut clicked = false;
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let button = action_button(theme, action_label, action_enabled, tint);
-            clicked = ui.add_enabled(action_enabled, button).clicked();
+            clicked = gradient_button(ui, theme, action_label, action_enabled, gradient).clicked();
             ui.add_space(12.0);
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                icon_badge(ui, tab.icon(), tint.gamma_multiply(0.18), tint, 36.0);
-                ui.add_space(10.0);
+                // Module badge: a glowing gradient tile with a white glyph.
+                let (badge, _) =
+                    ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                crate::effects::rect_glow(ui.painter(), badge, 12.0, gradient.0, 0.45);
+                crate::effects::gradient_rounded_rect(
+                    ui.painter(),
+                    badge,
+                    12.0,
+                    gradient.0,
+                    gradient.1,
+                );
+                crate::icons::paint_icon(
+                    ui.painter(),
+                    badge.shrink(10.0),
+                    tab.icon(),
+                    Color32::WHITE,
+                );
+                ui.add_space(12.0);
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(title)
-                            .size(19.0)
+                            .size(21.0)
                             .strong()
                             .color(theme.text_primary()),
                     );
@@ -234,7 +326,7 @@ pub fn segmented_bar(
         ui.allocate_exact_size(egui::vec2(width, bar_height), egui::Sense::hover());
     let radius = (bar_height * 0.5).round().clamp(3.0, 8.0) as u8;
     ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(radius), theme.bg());
+        .rect_filled(rect, egui::CornerRadius::same(radius), theme.elevated_bg());
 
     let mut x = rect.left();
     for (fraction, color, _) in segments {
@@ -291,15 +383,16 @@ pub fn circular_scan_gauge(ui: &mut egui::Ui, theme: &ThemeMode, props: ScanGaug
     let painter = ui.painter();
     let center = rect.center();
 
-    // Subtle glow fill + track ring
-    painter.circle_filled(center, radius, accent.gamma_multiply(0.08));
+    // Halo behind the ring, then a translucent track.
+    let accent_end = crate::effects::lerp_color(accent, theme.purple(), 0.75);
+    crate::effects::radial_glow(painter, center, radius * 1.35, accent, 0.35);
+    painter.circle_filled(center, radius - 4.0, theme.card_bg());
     painter.circle_stroke(
         center,
         radius,
-        egui::Stroke::new(6.0_f32, theme.elevated_bg()),
+        egui::Stroke::new(8.0_f32, theme.elevated_bg()),
     );
 
-    let steps = 48usize;
     let time = ui.input(|input| input.time);
     let (start_angle, sweep_angle) = if scanning {
         let spin = (time * 2.2) as f32;
@@ -313,27 +406,31 @@ pub fn circular_scan_gauge(ui: &mut egui::Ui, theme: &ThemeMode, props: ScanGaug
         (-std::f32::consts::FRAC_PI_2, std::f32::consts::TAU)
     };
 
-    let arc_color = if scanning || fraction.is_some() {
-        accent
+    if scanning || fraction.is_some() {
+        crate::effects::gradient_arc(
+            painter,
+            crate::effects::ArcGeometry {
+                center,
+                radius,
+                from_angle: start_angle,
+                sweep: sweep_angle,
+                width: 8.0,
+            },
+            accent,
+            accent_end,
+        );
     } else {
-        theme.text_secondary().gamma_multiply(0.45)
-    };
-    let points: Vec<egui::Pos2> = (0..=steps)
-        .map(|i| {
-            let t = i as f32 / steps as f32;
-            let angle = start_angle + sweep_angle * t;
-            center + egui::vec2(angle.cos(), angle.sin()) * radius
-        })
-        .collect();
-    painter.add(egui::Shape::line(
-        points,
-        egui::Stroke::new(6.0_f32, arc_color),
-    ));
+        painter.circle_stroke(
+            center,
+            radius,
+            egui::Stroke::new(8.0_f32, theme.text_secondary().gamma_multiply(0.35)),
+        );
+    }
 
     // Center typography
     let top_galley = egui::WidgetText::from(
         RichText::new(center_top)
-            .size(16.0)
+            .size(19.0)
             .strong()
             .color(theme.text_primary()),
     )
@@ -483,8 +580,14 @@ pub fn summary_bar(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let button = action_button(theme, action_label, action_enabled, theme.danger());
-                    clicked = ui.add_enabled(action_enabled, button).clicked();
+                    clicked = gradient_button(
+                        ui,
+                        theme,
+                        action_label,
+                        action_enabled,
+                        danger_gradient(theme),
+                    )
+                    .clicked();
                     ui.add_space(10.0);
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.vertical(|ui| {

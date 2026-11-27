@@ -35,7 +35,12 @@ walks, and drops the count when it shows the file it is hashing, because hashed 
 entries. Progress belongs to the tab that started the scan, so a slow scan is never shown on another tab and
 a superseded result cannot repaint or clear a newer one.
 
-Content uses soft, borderless card surfaces and spacing instead of outlines. Lists truncate long
+Every module has its own colour identity: a two-colour gradient that tints its sidebar badge, its
+page header badge, its primary button and a soft glow in the window backdrop. Content sits on
+translucent, borderless glass cards with a soft shadow over that backdrop; the review modal and
+popups stay opaque so a destructive decision is always read on a solid surface. Effects are static
+except where something is actually happening (the scan gauge, hover feedback), so the interface
+stays calm. Content uses soft, borderless card surfaces and spacing instead of outlines. Lists truncate long
 labels inside their column and scroll inside the window, so a populated App Uninstaller keeps the
 application rows readable and the detail panel fully visible at the 960x640 minimum window size.
 

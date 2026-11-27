@@ -98,22 +98,9 @@ impl NavTab {
     }
 
     /// CleanMyMac-inspired semantic accent color for each module's icon badge and header.
+    /// The module's identity colour: the start of its gradient.
     pub fn accent_color(self, theme: &ThemeMode) -> Color32 {
-        match self {
-            Self::SmartClean => theme.accent(),
-            Self::AppUninstaller => theme.purple(),
-            Self::ProjectPurge => theme.warning(),
-            Self::DeveloperStorage => theme.indigo(),
-            Self::StorageTreemap => theme.teal(),
-            Self::DuplicateFinder => theme.pink(),
-            Self::LargeFiles => theme.warning(),
-            Self::SmartDownloads => theme.accent(),
-            Self::MemoryManagement => theme.success(),
-            Self::HealthDoctor => theme.danger(),
-            Self::BrowserPrivacy => theme.teal(),
-            Self::History => theme.indigo(),
-            Self::Settings => theme.text_secondary(),
-        }
+        crate::effects::module_gradient(self, theme).0
     }
 }
 
@@ -358,7 +345,6 @@ fn nav_row(
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, NAV_ROW_HEIGHT), egui::Sense::hover());
     let response = ui.interact(rect, nav_row_id(tab), egui::Sense::click());
     let title = tab.title(language);
-    let tab_accent = tab.accent_color(theme_mode);
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
@@ -368,21 +354,26 @@ fn nav_row(
         )
     });
 
-    let fill = if selected {
-        tab_accent.gamma_multiply(0.16)
-    } else if response.hovered() {
-        theme_mode.elevated_bg()
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    let (gradient_start, gradient_end) = crate::effects::module_gradient(tab, theme_mode);
+    let hover =
+        ui.ctx()
+            .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.12);
     if selected {
-        let indicator = egui::Rect::from_min_size(
-            egui::pos2(rect.left(), rect.top() + 7.0),
-            egui::vec2(3.0, rect.height() - 14.0),
+        // Selected row: a glowing gradient pill in the module's colours.
+        crate::effects::rect_glow(ui.painter(), rect, 10.0, gradient_start, 0.35);
+        crate::effects::gradient_rounded_rect(
+            ui.painter(),
+            rect,
+            10.0,
+            gradient_start.gamma_multiply(0.55),
+            gradient_end.gamma_multiply(0.30),
         );
-        ui.painter()
-            .rect_filled(indicator, CornerRadius::same(2), tab_accent);
+    } else if hover > 0.0 {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(10),
+            theme_mode.hover_fill().gamma_multiply(1.6 * hover),
+        );
     }
     if response.has_focus() {
         ui.painter().rect_stroke(
@@ -400,18 +391,27 @@ fn nav_row(
         ),
         egui::vec2(NAV_BADGE_SIZE, NAV_BADGE_SIZE),
     );
-    let badge_bg = if selected {
-        tab_accent
-    } else {
-        tab_accent.gamma_multiply(0.16)
-    };
-    let badge_fg = if selected { Color32::WHITE } else { tab_accent };
-    paint_icon_badge(ui.painter(), badge_rect, tab.icon(), badge_bg, badge_fg);
+    // Every badge carries its module gradient, so the sidebar reads as a row of colours.
+    crate::effects::gradient_rounded_rect(
+        ui.painter(),
+        badge_rect,
+        7.0,
+        gradient_start,
+        gradient_end,
+    );
+    let badge_fg = Color32::WHITE;
+    paint_icon_badge(
+        ui.painter(),
+        badge_rect,
+        tab.icon(),
+        Color32::TRANSPARENT,
+        badge_fg,
+    );
 
     let text_color = if selected {
         theme_mode.text_primary()
     } else {
-        theme_mode.text_secondary()
+        lerp_text(theme_mode, hover)
     };
     let text_left = rect.left() + NAV_TEXT_INSET;
     let text_width = (rect.right() - NAV_TEXT_TRAILING_GAP - text_left).max(0.0);
@@ -434,4 +434,9 @@ fn nav_row(
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+}
+
+/// Unselected row text brightens towards the primary colour while hovered.
+fn lerp_text(theme: &ThemeMode, hover: f32) -> Color32 {
+    crate::effects::lerp_color(theme.text_secondary(), theme.text_primary(), hover)
 }
