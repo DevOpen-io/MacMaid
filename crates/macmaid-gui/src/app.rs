@@ -1605,6 +1605,14 @@ impl eframe::App for MacMaidGuiApp {
         let previous_theme = self.theme_mode;
         let logo = self.logo.texture();
 
+        // The module backdrop is painted first, on the background layer, so the frosted sidebar
+        // and the glass cards are laid over it.
+        crate::effects::paint_backdrop(
+            &ctx.layer_painter(egui::LayerId::background()),
+            ctx.screen_rect(),
+            &self.theme_mode,
+            self.current_tab,
+        );
         egui::SidePanel::left("macmaid_sidebar")
             .resizable(false)
             .exact_width(SIDEBAR_WIDTH)
@@ -1632,8 +1640,8 @@ impl eframe::App for MacMaidGuiApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(self.theme_mode.bg())
-                    .inner_margin(egui::Margin::symmetric(18, 16)),
+                    .fill(egui::Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin::symmetric(22, 18)),
             )
             .show(ctx, |ui| {
                 if let Some((message, is_error)) = self.global_status.clone() {

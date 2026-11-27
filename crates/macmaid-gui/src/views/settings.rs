@@ -1,7 +1,7 @@
 use crate::icons::{icon, icon_badge, Icon};
 use crate::theme::ThemeMode;
 use crate::views::sidebar::NavTab;
-use crate::views::widgets::{action_button, badge_pill, card_frame, selection_button};
+use crate::views::widgets::{badge_pill, card_frame, gradient_button, selection_button};
 use eframe::egui::{self, Color32, RichText};
 use macmaid_core::i18n::{translate, Language};
 use macmaid_core::update::UpdateStatus;
@@ -182,17 +182,14 @@ pub fn render_settings_view(
                         if state.is_checking_update {
                             ui.spinner();
                         }
-                        if ui
-                            .add_enabled(
-                                !state.is_checking_update,
-                                action_button(
-                                    theme,
-                                    t("Check for Updates"),
-                                    !state.is_checking_update,
-                                    theme.accent(),
-                                ),
-                            )
-                            .clicked()
+                        if gradient_button(
+                            ui,
+                            theme,
+                            t("Check for Updates"),
+                            !state.is_checking_update,
+                            (theme.accent(), theme.indigo()),
+                        )
+                        .clicked()
                         {
                             action = SettingsAction::CheckUpdates;
                         }
@@ -225,13 +222,14 @@ pub fn render_settings_view(
                             .desired_width(340.0),
                     );
                     let can_add = !state.new_rule_pattern.trim().is_empty();
-                    if ui
-                        .add_enabled(
-                            can_add,
-                            action_button(theme, t("Add Rule"), can_add, theme.accent())
-                                .min_size(egui::vec2(92.0, 24.0)),
-                        )
-                        .clicked()
+                    if gradient_button(
+                        ui,
+                        theme,
+                        t("Add Rule"),
+                        can_add,
+                        (theme.accent(), theme.indigo()),
+                    )
+                    .clicked()
                     {
                         action =
                             SettingsAction::AddWhitelistRule(state.new_rule_pattern.trim().into());

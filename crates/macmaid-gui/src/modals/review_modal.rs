@@ -62,7 +62,7 @@ pub fn render_review_modal(
     let modal_width = (ctx.screen_rect().width() - 48.0).clamp(420.0, 680.0);
     let modal = egui::Modal::new(egui::Id::new("macmaid_safety_review")).frame(
         egui::Frame::popup(&ctx.style())
-            .fill(theme.card_bg())
+            .fill(theme.popup_bg())
             .stroke(theme.hairline())
             .corner_radius(theme.corner_radius_lg())
             .inner_margin(20.0),

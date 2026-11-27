@@ -6,7 +6,8 @@ use crate::scan_progress::ActiveScan;
 use crate::theme::ThemeMode;
 use crate::views::sidebar::NavTab;
 use crate::views::widgets::{
-    action_button, badge_pill, page_header_with_icon, scan_progress_indicator, trailing_label,
+    badge_pill, danger_gradient, gradient_button, page_header_with_icon, scan_progress_indicator,
+    trailing_label,
 };
 use eframe::egui::{self, Color32, RichText};
 use macmaid_core::apps::{AppComponent, InstalledApplication, AUTOMATED_UNINSTALL_AVAILABLE};
@@ -334,13 +335,15 @@ fn render_detail(
             },
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let button = action_button(
+            if gradient_button(
+                ui,
                 theme,
                 t("Uninstall Application"),
                 uninstall_available,
-                theme.danger(),
-            );
-            if ui.add_enabled(uninstall_available, button).clicked() {
+                danger_gradient(theme),
+            )
+            .clicked()
+            {
                 let components = state
                     .app_components
                     .iter()

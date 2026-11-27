@@ -6,7 +6,7 @@ use crate::treemap_layout::{
     compute_treemap_layout, TreemapCategory, TreemapRect, TREEMAP_MAX_RECTANGLES,
 };
 use crate::views::sidebar::NavTab;
-use crate::views::widgets::{action_button, card_frame, scan_progress_indicator, trailing_label};
+use crate::views::widgets::{card_frame, gradient_button, scan_progress_indicator, trailing_label};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use macmaid_core::analyzer::{DirectoryEntry, EntryMeasurement, MeasurementState};
 use macmaid_core::i18n::{translate, Language};
@@ -480,14 +480,17 @@ pub fn render_treemap_view(
             );
             ui.label(RichText::new(t("Storage Treemap")).size(18.0).strong());
             ui.separator();
-            if ui
-                .add(action_button(
+            if gradient_button(
+                ui,
+                theme,
+                t("Scan Current"),
+                true,
+                crate::effects::module_gradient(
+                    crate::views::sidebar::NavTab::StorageTreemap,
                     theme,
-                    t("Scan Current"),
-                    true,
-                    treemap_accent,
-                ))
-                .clicked()
+                ),
+            )
+            .clicked()
             {
                 action = TreemapAction::TriggerScan(state.current_path.clone());
             }

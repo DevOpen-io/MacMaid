@@ -100,7 +100,7 @@ pub fn render_duplicates_view(
         ui,
         theme,
         &[
-            (Icon::CheckCircle, accent, t("Size-First BLAKE3 Hashing")),
+            (Icon::CheckCircle, accent, t("Size-First SHA-256 Hashing")),
             (
                 Icon::Shield,
                 theme.success(),
