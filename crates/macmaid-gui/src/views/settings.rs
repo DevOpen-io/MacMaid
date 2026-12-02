@@ -1,7 +1,6 @@
 use crate::icons::{icon, icon_badge, Icon};
 use crate::theme::ThemeMode;
-use crate::views::sidebar::NavTab;
-use crate::views::widgets::{badge_pill, card_frame, gradient_button, selection_button};
+use crate::views::widgets::{badge_pill, card_frame, primary_button, selection_button};
 use eframe::egui::{self, Color32, RichText};
 use macmaid_core::i18n::{translate, Language};
 use macmaid_core::update::UpdateStatus;
@@ -45,39 +44,28 @@ pub fn render_settings_view(
     let mut action = SettingsAction::None;
     let initial_language = *language;
     let t = |key| translate(key, initial_language);
-    let accent = NavTab::Settings.accent_color(theme);
+    let accent = theme.accent();
 
-    ui.horizontal(|ui| {
-        icon_badge(
-            ui,
-            Icon::Settings,
-            theme.accent().gamma_multiply(0.16),
-            theme.accent(),
-            36.0,
+    ui.vertical(|ui| {
+        ui.label(
+            RichText::new(t("Settings"))
+                .size(27.0)
+                .color(theme.text_primary()),
         );
-        ui.add_space(8.0);
-        ui.vertical(|ui| {
-            ui.label(
-                RichText::new(t("Settings"))
-                    .size(19.0)
-                    .strong()
-                    .color(theme.text_primary()),
-            );
-            ui.label(
-                RichText::new(t("Appearance & Language"))
-                    .size(11.5)
-                    .color(theme.text_secondary()),
-            );
-        });
+        ui.label(
+            RichText::new(t("Appearance & Language"))
+                .size(11.5)
+                .color(theme.text_secondary()),
+        );
     });
-    ui.add_space(10.0);
+    ui.add_space(16.0);
 
     egui::ScrollArea::vertical().show(ui, |ui| {
         section(
             ui,
             *theme,
             Icon::Lock,
-            theme.success(),
+            theme.text_secondary(),
             t("Local Processing"),
             |ui| {
                 ui.add(
@@ -135,7 +123,7 @@ pub fn render_settings_view(
             ui,
             *theme,
             Icon::Refresh,
-            theme.indigo(),
+            theme.accent(),
             t("Software Updates"),
             |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -182,13 +170,7 @@ pub fn render_settings_view(
                         if state.is_checking_update {
                             ui.spinner();
                         }
-                        if gradient_button(
-                            ui,
-                            theme,
-                            t("Check for Updates"),
-                            !state.is_checking_update,
-                            (theme.accent(), theme.indigo()),
-                        )
+                        if primary_button(ui, theme, t("Check for Updates"), !state.is_checking_update)
                         .clicked()
                         {
                             action = SettingsAction::CheckUpdates;
@@ -222,13 +204,7 @@ pub fn render_settings_view(
                             .desired_width(340.0),
                     );
                     let can_add = !state.new_rule_pattern.trim().is_empty();
-                    if gradient_button(
-                        ui,
-                        theme,
-                        t("Add Rule"),
-                        can_add,
-                        (theme.accent(), theme.indigo()),
-                    )
+                    if primary_button(ui, theme, t("Add Rule"), can_add)
                     .clicked()
                     {
                         action =

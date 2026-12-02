@@ -55,8 +55,9 @@ Additional rules:
 - A recursive cleanup blocks mutation of the whole item before deleting anything when its preflight observes a whitelist-protected entry inside it, including a rule that matches only a nested descendant. The preflight is point-in-time: filesystem or policy changes after the walk are not covered by that guarantee.
 - Disk Analyzer never permanently deletes. Selected user items move to Trash.
 - `.app`, Photo libraries and protected Library content are not analyzer trash targets.
-- Application removal is refused while no supported route proves which package manager owns a bundle.
-- Application bundles and their bundle-ID-derived components stay read-only in the App Uninstaller.
+- Application removal requires proven ownership: a Homebrew cask that declares the installed `.app` artifact, an App Store bundle with its receipt, or an unmanaged user-owned bundle. A pkg-owned or unverified bundle is refused.
+- A manager-owned bundle is removed only by its manager command (`brew uninstall --cask <token>`), never by raw recursive deletion, and a failed manager command never falls back to the Trash.
+- Every application removal is a reviewed plan with a single-use token; execution re-verifies ownership, running state, bundle identity and each component path, and a running application is never removed.
 - User data is never removed with an application.
 - Project artifacts need a known name **and** a project marker at execution time; `build/` and `dist/` additionally need evidence that the owning tool generated them.
 - Developer cache sections must still match a current recognized section at execution time. Poetry virtual environments are never part of a section.

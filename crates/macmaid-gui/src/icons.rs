@@ -56,12 +56,11 @@ pub fn icon_badge(
     response
 }
 
-/// Paint a rounded-square module badge inside an already allocated rectangle.
-pub fn paint_icon_badge(painter: &Painter, rect: Rect, icon_kind: Icon, bg: Color32, fg: Color32) {
+/// Paint a module glyph inside an already allocated square. Pure keeps iconography monochrome,
+/// so the badge background is never filled; the glyph itself carries the meaning.
+pub fn paint_icon_badge(painter: &Painter, rect: Rect, icon_kind: Icon, _bg: Color32, fg: Color32) {
     let side = rect.width().min(rect.height());
-    let radius = (side * 0.28).round().clamp(3.0, 12.0) as u8;
-    painter.rect_filled(rect, eframe::egui::CornerRadius::same(radius), bg);
-    paint_icon(painter, rect.shrink(side * 0.2), icon_kind, fg);
+    paint_icon(painter, rect.shrink(side * 0.12), icon_kind, fg);
 }
 
 /// Paint one catalogue glyph inside an already allocated square, so a view can reserve the same

@@ -1,15 +1,19 @@
-use crate::icons::{icon, paint_icon_badge, Icon};
-use crate::theme::ThemeMode;
-use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, StrokeKind, TextureHandle};
+//! The Pure sidebar: flat monochrome navigation rows, uppercase group headings, a thin
+//! selection indicator, the original logo and the real disk capacity at the bottom.
+
+use crate::icons::Icon;
+use crate::theme::{metrics, space, text, ThemeMode};
+use eframe::egui::{
+    self, Color32, CornerRadius, RichText, Sense, Stroke, StrokeKind, TextureHandle,
+};
 use macmaid_core::i18n::{translate, Language};
 
-pub const SIDEBAR_WIDTH: f32 = 236.0;
-const NAV_ROW_HEIGHT: f32 = 32.0;
-const NAV_BADGE_SIZE: f32 = 22.0;
-const NAV_ICON_INSET: f32 = 8.0;
-const NAV_TEXT_INSET: f32 = 38.0;
-const NAV_TEXT_TRAILING_GAP: f32 = 8.0;
-const BRAND_LOGO_SIZE: f32 = 38.0;
+pub const SIDEBAR_WIDTH: f32 = 204.0;
+const NAV_ICON_SIZE: f32 = 15.0;
+const NAV_ICON_INSET: f32 = 9.0;
+const NAV_TEXT_INSET: f32 = 32.0;
+const BRAND_LOGO_SIZE: f32 = 28.0;
+const SELECTION_BAR_WIDTH: f32 = 2.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SidebarDiskSummary {
@@ -42,20 +46,16 @@ const CLEANUP_TABS: &[NavTab] = &[
     NavTab::DeveloperStorage,
 ];
 
-const TOOL_TABS: &[NavTab] = &[
+const ANALYSIS_TABS: &[NavTab] = &[
+    NavTab::MemoryManagement,
     NavTab::StorageTreemap,
     NavTab::DuplicateFinder,
     NavTab::LargeFiles,
     NavTab::SmartDownloads,
-    NavTab::MemoryManagement,
+    NavTab::BrowserPrivacy,
 ];
 
-const SYSTEM_TABS: &[NavTab] = &[
-    NavTab::HealthDoctor,
-    NavTab::BrowserPrivacy,
-    NavTab::History,
-    NavTab::Settings,
-];
+const SYSTEM_TABS: &[NavTab] = &[NavTab::HealthDoctor, NavTab::History, NavTab::Settings];
 
 impl NavTab {
     pub fn title(self, language: Language) -> &'static str {
@@ -96,19 +96,13 @@ impl NavTab {
             Self::Settings => Icon::Settings,
         }
     }
-
-    /// CleanMyMac-inspired semantic accent color for each module's icon badge and header.
-    /// The module's identity colour: the start of its gradient.
-    pub fn accent_color(self, theme: &ThemeMode) -> Color32 {
-        crate::effects::module_gradient(self, theme).0
-    }
 }
 
 /// Sidebar sections in presentation order. Every [`NavTab`] appears exactly once.
 pub fn navigation_groups() -> [(&'static str, &'static [NavTab]); 3] {
     [
         ("Cleanup", CLEANUP_TABS),
-        ("Tools", TOOL_TABS),
+        ("Analysis", ANALYSIS_TABS),
         ("System", SYSTEM_TABS),
     ]
 }
@@ -142,35 +136,21 @@ pub fn render_sidebar_with_status(
     logo: Option<&TextureHandle>,
     disk_summary: Option<&SidebarDiskSummary>,
 ) {
-    ui.add_space(14.0);
+    ui.add_space(space::MD);
     ui.horizontal(|ui| {
-        brand_tile(ui, theme_mode, logo);
-        ui.add_space(9.0);
+        brand_mark(ui, theme_mode, logo);
+        ui.add_space(space::SM);
         ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("MacMaid")
-                        .size(17.5)
-                        .strong()
-                        .color(theme_mode.text_primary()),
-                );
-                egui::Frame::NONE
-                    .fill(theme_mode.accent().gamma_multiply(0.18))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(5, 1))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!("v{}", macmaid_core::VERSION))
-                                .size(9.5)
-                                .strong()
-                                .color(theme_mode.accent()),
-                        );
-                    });
-            });
+            ui.label(
+                RichText::new("MacMaid")
+                    .size(17.0)
+                    .strong()
+                    .color(theme_mode.text_primary()),
+            );
             ui.add(
                 egui::Label::new(
-                    RichText::new(translate("Mac Cleaner", language))
-                        .size(10.5)
+                    RichText::new(translate("Local system utility", language))
+                        .size(text::META)
                         .color(theme_mode.text_secondary()),
                 )
                 .truncate(),
@@ -178,39 +158,71 @@ pub fn render_sidebar_with_status(
         });
     });
 
-    ui.add_space(16.0);
+    ui.add_space(space::MD);
 
-    let footer_reserve = if disk_summary.is_some() { 152.0 } else { 52.0 };
-    let navigation_height = (ui.available_height() - footer_reserve).max(160.0);
-    egui::ScrollArea::vertical()
-        .id_salt("sidebar_navigation")
-        .auto_shrink([false, false])
-        .max_height(navigation_height)
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 3.0;
-            for (group, tabs) in navigation_groups() {
-                ui.label(
-                    RichText::new(translate(group, language).to_uppercase())
-                        .size(9.5)
-                        .strong()
-                        .color(theme_mode.text_secondary()),
-                );
-                for tab in tabs {
-                    nav_row(ui, current_tab, *tab, language, theme_mode);
+    // The navigation scrolls inside the space above a pinned footer. Splitting the panel first
+    // means the footer can never overlap the last row; a window too short for all 13 modules
+    // shows a permanent scrollbar instead of hiding an entry or clipping it under the footer.
+    let (content_rect, footer_rect) = crate::views::widgets::split_footer(ui, 64.0);
+    // A short window tightens the rows so all 13 modules stay on screen; a normal window keeps
+    // the reference row height.
+    let row_height = if ui.ctx().screen_rect().height() < 700.0 {
+        28.0
+    } else {
+        metrics::NAV_ROW_HEIGHT
+    };
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("sidebar_navigation")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .auto_shrink([false, false])
+            .max_height(content_rect.height())
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                for (group, tabs) in navigation_groups() {
+                    if group != "Cleanup" {
+                        ui.add_space(4.0);
+                    }
+                    ui.add_space(1.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(translate(group, language).to_uppercase())
+                                .size(10.0)
+                                .strong()
+                                .color(theme_mode.text_secondary()),
+                        )
+                        .truncate(),
+                    );
+                    ui.add_space(1.0);
+                    for tab in tabs {
+                        nav_row(ui, current_tab, *tab, language, theme_mode, row_height);
+                    }
                 }
-                ui.add_space(6.0);
-            }
-        });
-
-    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-        ui.add_space(10.0);
-        appearance_toggle(ui, language, theme_mode);
-        if let Some(disk) = disk_summary {
-            ui.add_space(6.0);
-            disk_summary_widget(ui, theme_mode, language, disk);
-        }
-        ui.separator();
+                if let Some(disk) = disk_summary {
+                    ui.add_space(space::MD);
+                    separator_rule(ui, theme_mode);
+                    ui.add_space(space::MD);
+                    disk_summary_widget(ui, theme_mode, language, disk);
+                    ui.add_space(space::SM);
+                }
+            });
     });
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
+        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+            separator_rule(ui, theme_mode);
+            ui.add_space(space::SM);
+            appearance_toggle(ui, language, theme_mode);
+        });
+    });
+}
+
+fn separator_rule(ui: &mut egui::Ui, theme: &ThemeMode) {
+    let width = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(0), theme.separator_color());
 }
 
 fn appearance_toggle(ui: &mut egui::Ui, language: Language, theme_mode: &mut ThemeMode) {
@@ -218,26 +230,34 @@ fn appearance_toggle(ui: &mut egui::Ui, language: Language, theme_mode: &mut The
         ThemeMode::Dark => (Icon::Sun, "Light", ThemeMode::Light),
         ThemeMode::Light => (Icon::Moon, "Dark", ThemeMode::Dark),
     };
-    let text = format!(
-        "    {} · {}",
-        translate("Appearance", language),
-        translate(label, language)
+    let width = ui.available_width();
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, metrics::NAV_ROW_HEIGHT), Sense::click());
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), theme_mode.hover_fill());
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(
+            rect.left() + NAV_ICON_INSET + NAV_ICON_SIZE / 2.0,
+            rect.center().y,
+        ),
+        egui::vec2(NAV_ICON_SIZE, NAV_ICON_SIZE),
     );
-    let response = ui.add_sized(
-        [ui.available_width(), 28.0],
-        egui::Button::new(
-            RichText::new(text)
-                .size(11.0)
-                .color(theme_mode.text_primary()),
-        )
-        .fill(theme_mode.elevated_bg())
-        .corner_radius(theme_mode.corner_radius_sm()),
+    crate::icons::paint_icon(
+        ui.painter(),
+        icon_rect,
+        icon_kind,
+        theme_mode.text_secondary(),
     );
-    let icon_rect = egui::Rect::from_min_size(
-        egui::pos2(response.rect.left() + 10.0, response.rect.center().y - 7.0),
-        egui::vec2(14.0, 14.0),
+    ui.painter().text(
+        egui::pos2(rect.left() + NAV_TEXT_INSET, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        translate(label, language),
+        egui::FontId::proportional(text::NAV),
+        theme_mode.text_secondary(),
     );
-    crate::icons::paint_icon(ui.painter(), icon_rect, icon_kind, theme_mode.accent());
     if response.clicked() {
         *theme_mode = next;
     }
@@ -254,67 +274,66 @@ fn disk_summary_widget(
     } else {
         0.0
     };
-    let bar_color = if frac >= 0.85 {
-        theme.danger()
-    } else if frac >= 0.7 {
-        theme.warning()
-    } else {
-        theme.teal()
-    };
-
-    egui::Frame::NONE
-        .fill(theme.elevated_bg())
-        .corner_radius(theme.corner_radius_sm())
-        .inner_margin(egui::Margin::symmetric(9, 7))
-        .show(ui, |ui| {
-            ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                ui.horizontal(|ui| {
-                    icon(ui, Icon::HardDrive, bar_color, 13.0);
-                    ui.add_space(2.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(translate("Mac Storage", language))
-                                .size(10.5)
-                                .strong()
-                                .color(theme.text_primary()),
-                        )
-                        .truncate(),
-                    );
-                });
-                ui.add_space(4.0);
-                let width = ui.available_width().max(24.0);
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(width, 6.0), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(3), theme.bg());
-                let fill_width = (rect.width() * frac).max(4.0).min(rect.width());
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(rect.min, egui::vec2(fill_width, rect.height())),
-                    CornerRadius::same(3),
-                    bar_color,
-                );
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "{} {}",
-                            macmaid_core::system::human_bytes(disk.available_bytes),
-                            translate("Free", language)
-                        ))
-                        .size(10.0)
-                        .color(theme.text_secondary()),
-                    )
-                    .truncate(),
-                );
-            });
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(translate("Mac Storage", language))
+                    .size(text::META)
+                    .strong()
+                    .color(theme.text_primary()),
+            )
+            .truncate(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("{}%", (frac * 100.0).round() as u32))
+                    .size(text::META)
+                    .color(theme.text_secondary()),
+            );
         });
+    });
+    ui.add_space(6.0);
+    let width = ui.available_width().max(24.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 6.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(3), theme.separator_color());
+    let fill_width = (rect.width() * frac).max(3.0).min(rect.width());
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(rect.min, egui::vec2(fill_width, rect.height())),
+        CornerRadius::same(3),
+        if frac >= 0.9 {
+            theme.danger()
+        } else {
+            theme.accent()
+        },
+    );
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "{} {}",
+                    macmaid_core::system::human_bytes(disk.used_bytes),
+                    translate("used", language)
+                ))
+                .size(10.0)
+                .color(theme.text_secondary()),
+            )
+            .truncate(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(macmaid_core::system::human_bytes(disk.total_bytes))
+                    .size(10.0)
+                    .color(theme.text_secondary()),
+            );
+        });
+    });
 }
 
-fn brand_tile(ui: &mut egui::Ui, theme: &ThemeMode, logo: Option<&TextureHandle>) {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(BRAND_LOGO_SIZE, BRAND_LOGO_SIZE),
-        egui::Sense::hover(),
-    );
+fn brand_mark(ui: &mut egui::Ui, theme: &ThemeMode, logo: Option<&TextureHandle>) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(BRAND_LOGO_SIZE, BRAND_LOGO_SIZE), Sense::hover());
     match logo {
         Some(texture) => {
             ui.painter().image(
@@ -325,10 +344,7 @@ fn brand_tile(ui: &mut egui::Ui, theme: &ThemeMode, logo: Option<&TextureHandle>
             );
         }
         None => {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(9), theme.accent());
-            let mut logo_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(8.0)));
-            icon(&mut logo_ui, Icon::Clean, Color32::WHITE, 22.0);
+            crate::icons::paint_icon(ui.painter(), rect, Icon::Clean, theme.text_primary());
         }
     }
 }
@@ -339,11 +355,12 @@ fn nav_row(
     tab: NavTab,
     language: Language,
     theme_mode: &ThemeMode,
+    row_height: f32,
 ) {
     let selected = *current_tab == tab;
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, NAV_ROW_HEIGHT), egui::Sense::hover());
-    let response = ui.interact(rect, nav_row_id(tab), egui::Sense::click());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, row_height), Sense::hover());
+    let response = ui.interact(rect, nav_row_id(tab), Sense::click());
     let title = tab.title(language);
     response.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -354,76 +371,66 @@ fn nav_row(
         )
     });
 
-    let (gradient_start, gradient_end) = crate::effects::module_gradient(tab, theme_mode);
-    let hover =
-        ui.ctx()
-            .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.12);
     if selected {
-        // Selected row: a glowing gradient pill in the module's colours.
-        crate::effects::rect_glow(ui.painter(), rect, 10.0, gradient_start, 0.35);
-        crate::effects::gradient_rounded_rect(
-            ui.painter(),
-            rect,
-            10.0,
-            gradient_start.gamma_multiply(0.55),
-            gradient_end.gamma_multiply(0.30),
-        );
-    } else if hover > 0.0 {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(0), theme_mode.selected_surface());
         ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(10),
-            theme_mode.hover_fill().gamma_multiply(1.6 * hover),
+            egui::Rect::from_min_size(rect.min, egui::vec2(SELECTION_BAR_WIDTH, rect.height())),
+            CornerRadius::same(0),
+            theme_mode.accent(),
         );
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), theme_mode.hover_fill());
     }
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(8),
+            CornerRadius::same(4),
             Stroke::new(1.0_f32, theme_mode.accent()),
             StrokeKind::Inside,
         );
     }
 
-    let badge_rect = egui::Rect::from_min_size(
+    let icon_rect = egui::Rect::from_center_size(
         egui::pos2(
-            rect.left() + NAV_ICON_INSET,
-            rect.center().y - NAV_BADGE_SIZE / 2.0,
+            rect.left() + NAV_ICON_INSET + NAV_ICON_SIZE / 2.0,
+            rect.center().y,
         ),
-        egui::vec2(NAV_BADGE_SIZE, NAV_BADGE_SIZE),
+        egui::vec2(NAV_ICON_SIZE, NAV_ICON_SIZE),
     );
-    // Every badge carries its module gradient, so the sidebar reads as a row of colours.
-    crate::effects::gradient_rounded_rect(
+    crate::icons::paint_icon(
         ui.painter(),
-        badge_rect,
-        7.0,
-        gradient_start,
-        gradient_end,
-    );
-    let badge_fg = Color32::WHITE;
-    paint_icon_badge(
-        ui.painter(),
-        badge_rect,
+        icon_rect,
         tab.icon(),
-        Color32::TRANSPARENT,
-        badge_fg,
+        if selected {
+            theme_mode.text_primary()
+        } else {
+            theme_mode.text_secondary()
+        },
     );
 
     let text_color = if selected {
         theme_mode.text_primary()
     } else {
-        lerp_text(theme_mode, hover)
+        theme_mode.text_secondary()
     };
-    let text_left = rect.left() + NAV_TEXT_INSET;
-    let text_width = (rect.right() - NAV_TEXT_TRAILING_GAP - text_left).max(0.0);
-    let galley = egui::WidgetText::from(RichText::new(title).size(12.5).strong().color(text_color))
+    let mut font = egui::FontId::proportional(text::NAV);
+    if selected {
+        font.size += 0.2;
+    }
+    let galley = egui::WidgetText::from(RichText::new(title).font(font).color(text_color))
         .into_galley(
             ui,
             Some(egui::TextWrapMode::Truncate),
-            text_width,
+            (rect.right() - space::SM - (rect.left() + NAV_TEXT_INSET)).max(0.0),
             egui::TextStyle::Body,
         );
     ui.painter().galley(
-        egui::pos2(text_left, rect.center().y - galley.size().y / 2.0),
+        egui::pos2(
+            rect.left() + NAV_TEXT_INSET,
+            rect.center().y - galley.size().y / 2.0,
+        ),
         galley,
         text_color,
     );
@@ -434,9 +441,4 @@ fn nav_row(
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-}
-
-/// Unselected row text brightens towards the primary colour while hovered.
-fn lerp_text(theme: &ThemeMode, hover: f32) -> Color32 {
-    crate::effects::lerp_color(theme.text_secondary(), theme.text_primary(), hover)
 }

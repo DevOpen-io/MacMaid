@@ -12,13 +12,45 @@ use crate::cleaner::Cleaner;
 use crate::safety::dirs_home;
 use crate::system::{run_command, size_of, which};
 
-/// Automated application uninstall is unavailable: no supported route proves which package manager
-/// owns a bundle. A `brew list --cask` name match is a heuristic, and neither a missing `brew`
-/// binary nor an absent cask match proves that a bundle is unmanaged, so guessing could remove
-/// files MacMaid does not own. The constant only tells the desktop view that the action cannot be
-/// offered; [`ApplicationManager::uninstall_app`] and
-/// [`crate::operations::OperationService::stage_uninstall`] refuse regardless of its value.
-pub const AUTOMATED_UNINSTALL_AVAILABLE: bool = false;
+/// How a bundle is owned, established from evidence rather than a name guess.
+///
+/// - `Homebrew` requires the installed cask to declare this exact `.app` artifact, so removal is a
+///   manager command and never a raw recursive delete.
+/// - `Package` is a bundle owned by a pkg receipt; macOS has no supported uninstall for it, so
+///   removal is refused.
+/// - `AppStore` is a self-contained bundle with an App Store receipt; macOS removes those by
+///   moving the bundle to the Trash.
+/// - `Unmanaged` is a user-owned bundle with no manager or receipt claiming it.
+/// - `Unknown` means ownership could not be established; the operation fails closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "detail")]
+pub enum AppOwnership {
+    #[default]
+    Unmanaged,
+    AppStore,
+    Homebrew {
+        token: String,
+    },
+    Package {
+        id: String,
+    },
+    Unknown,
+}
+
+impl AppOwnership {
+    /// Whether a reviewed uninstall route exists for this bundle.
+    pub fn uninstall_supported(&self) -> bool {
+        matches!(
+            self,
+            Self::Unmanaged | Self::AppStore | Self::Homebrew { .. }
+        )
+    }
+
+    /// Whether removal runs through the owning package manager instead of the Trash.
+    pub fn uses_manager(&self) -> bool {
+        matches!(self, Self::Homebrew { .. })
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +62,8 @@ pub struct InstalledApplication {
     pub bytes: u64,
     pub brew_cask: Option<String>,
     pub is_running: bool,
+    #[serde(default)]
+    pub ownership: AppOwnership,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,13 +89,6 @@ pub struct UninstallOutcome {
 pub struct ApplicationManager;
 
 impl ApplicationManager {
-    /// The refusal every automated uninstall route returns before it touches the filesystem.
-    pub fn automated_uninstall_refusal(app_name: &str) -> String {
-        format!(
-            "MacMaid cannot prove which package manager owns {app_name}, so it will not remove the application automatically; nothing was removed"
-        )
-    }
-
     pub fn valid_bundle_id(value: &str) -> bool {
         let parts: Vec<&str> = value.split('.').collect();
         parts.len() >= 2
@@ -85,7 +112,8 @@ impl ApplicationManager {
         let home = dirs_home().unwrap_or_else(|| PathBuf::from("/Users/unknown"));
         let search_roots = [PathBuf::from("/Applications"), home.join("Applications")];
 
-        let homebrew_casks = Self::detect_homebrew_casks();
+        let (homebrew_casks, cask_app_map) = Self::detect_homebrew_casks();
+        let brew_binary = which("brew");
         let running_processes = Self::running_process_snapshot();
 
         for root in &search_roots {
@@ -102,9 +130,13 @@ impl ApplicationManager {
 
                     let path = entry.path();
                     if path.is_dir() && path.extension().map(|e| e == "app").unwrap_or(false) {
-                        if let Some(mut app) =
-                            Self::inspect_app_bundle(&path, &homebrew_casks, cancellation)
-                        {
+                        if let Some(mut app) = Self::inspect_app_bundle(
+                            &path,
+                            &homebrew_casks,
+                            &cask_app_map,
+                            brew_binary.as_deref(),
+                            cancellation,
+                        ) {
                             let bundle_prefix = format!("{}/Contents/", app.path);
                             app.is_running = running_processes.iter().any(|(name, executable)| {
                                 executable.starts_with(&bundle_prefix)
@@ -124,6 +156,8 @@ impl ApplicationManager {
     fn inspect_app_bundle(
         path: &Path,
         casks: &HashSet<String>,
+        cask_apps: &std::collections::HashMap<String, String>,
+        brew: Option<&Path>,
         cancellation: Option<&CancellationToken>,
     ) -> Option<InstalledApplication> {
         let info_plist = path.join("Contents/Info.plist");
@@ -171,11 +205,18 @@ impl ApplicationManager {
             .to_string_lossy()
             .to_lowercase();
         let normalized_stem = normalize_app_key(&stem);
-        let cask_match = casks
-            .iter()
-            .find(|cask| normalize_app_key(cask) == normalized_stem)
-            .cloned();
+        let bundle_file = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let cask_match = cask_apps.get(&bundle_file).cloned().or_else(|| {
+            casks
+                .iter()
+                .find(|cask| normalize_app_key(cask) == normalized_stem)
+                .cloned()
+        });
 
+        let ownership = Self::detect_ownership(path, cask_match.as_deref(), cask_apps, brew);
         Some(InstalledApplication {
             name,
             path: path.to_string_lossy().to_string(),
@@ -184,7 +225,59 @@ impl ApplicationManager {
             bytes,
             brew_cask: cask_match,
             is_running: false,
+            ownership,
         })
+    }
+
+    /// Establish ownership from evidence. A missing tool or any ambiguity becomes `Unknown`, which
+    /// never unlocks removal.
+    fn detect_ownership(
+        bundle: &Path,
+        cask: Option<&str>,
+        cask_apps: &std::collections::HashMap<String, String>,
+        brew: Option<&Path>,
+    ) -> AppOwnership {
+        if bundle.join("Contents/_MASReceipt/receipt").is_file() {
+            return AppOwnership::AppStore;
+        }
+        let file_name = bundle
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        // A listing that already declares this artifact proves ownership without a second query.
+        if let Some(token) = cask_apps.get(&file_name.to_lowercase()) {
+            return AppOwnership::Homebrew {
+                token: token.clone(),
+            };
+        }
+        if let (Some(token), Some(brew)) = (cask, brew) {
+            if Self::cask_declares_app(brew, token, &file_name) {
+                return AppOwnership::Homebrew {
+                    token: token.to_string(),
+                };
+            }
+        }
+        match package_owner(bundle) {
+            Ok(Some(id)) => AppOwnership::Package { id },
+            Ok(None) => AppOwnership::Unmanaged,
+            // A query that could not run proves nothing, and an unproven bundle is never removed.
+            Err(()) => AppOwnership::Unknown,
+        }
+    }
+
+    /// Ask the owning cask whether it installs this exact `.app` file name. A name match alone is
+    /// not enough: the manager must declare the artifact.
+    fn cask_declares_app(brew: &Path, token: &str, file_name: &str) -> bool {
+        if !valid_cask_token(token) {
+            return false;
+        }
+        let res = run_command(
+            &brew.to_string_lossy(),
+            &["info", "--cask", "--json=v2", token],
+            Duration::from_secs(20),
+            None,
+        );
+        res.succeeded() && brew_json_declares_app(&res.stdout, token, file_name)
     }
 
     fn running_process_snapshot() -> Vec<(String, String)> {
@@ -205,8 +298,11 @@ impl ApplicationManager {
             .collect()
     }
 
-    fn detect_homebrew_casks() -> HashSet<String> {
+    /// Installed cask tokens, plus the `.app` artifact map when the listing exposes one. The map
+    /// lets a cask whose token does not resemble its app name still prove ownership.
+    fn detect_homebrew_casks() -> (HashSet<String>, std::collections::HashMap<String, String>) {
         let mut casks = HashSet::new();
+        let mut app_map = std::collections::HashMap::new();
         if let Some(brew) = which("brew") {
             let res = run_command(
                 &brew.to_string_lossy(),
@@ -222,8 +318,17 @@ impl ApplicationManager {
                     }
                 }
             }
+            let detailed = run_command(
+                &brew.to_string_lossy(),
+                &["list", "--cask", "--json=v2"],
+                Duration::from_secs(20),
+                None,
+            );
+            if detailed.succeeded() {
+                app_map = brew_list_json_app_map(&detailed.stdout);
+            }
         }
-        casks
+        (casks, app_map)
     }
 
     pub fn scan_app_components(bundle_id: &str) -> Vec<AppComponent> {
@@ -365,18 +470,163 @@ impl ApplicationManager {
         Ok(path)
     }
 
-    /// Automated bundle removal stays fail-closed. A package-manager guess would either run a
-    /// manager command for a bundle the manager does not own, or move a managed bundle to Trash,
-    /// so this refuses before any manager command or Trash move, and never falls back from one to
-    /// the other. Read-only inventory and inspection stay available.
+    /// Re-establish ownership right before a plan is staged or executed. A bundle whose manager
+    /// claim disappeared (or appeared) between scan and execution is never removed on the old
+    /// decision.
+    pub fn verify_ownership(app: &InstalledApplication) -> AppOwnership {
+        let brew_binary = which("brew");
+        let (_, cask_apps) = Self::detect_homebrew_casks();
+        Self::detect_ownership(
+            Path::new(&app.path),
+            app.brew_cask.as_deref(),
+            &cask_apps,
+            brew_binary.as_deref(),
+        )
+    }
+
+    /// Whether the bundle is still running. A running bundle is never removed.
+    pub fn application_is_running(app: &InstalledApplication) -> bool {
+        let prefix = format!("{}/Contents/", app.path);
+        Self::running_process_snapshot()
+            .iter()
+            .any(|(name, executable)| {
+                executable.starts_with(&prefix) || name.eq_ignore_ascii_case(&app.name)
+            })
+    }
+
+    /// Removal is only ever performed by [`crate::operations::OperationService`], which stages a
+    /// review plan and consumes a single-use token. This entry point refuses and explains why.
     pub fn uninstall_app(
         app: &InstalledApplication,
         _selected_components: &[AppComponent],
         _allow_user_data: bool,
         _cleaner: &Cleaner,
     ) -> Result<UninstallOutcome, String> {
-        Err(Self::automated_uninstall_refusal(&app.name))
+        Err(Self::uninstall_refusal(app))
     }
+
+    /// The exact reason an application cannot be removed automatically, or a pointer to the
+    /// reviewed path when it can.
+    pub fn uninstall_refusal(app: &InstalledApplication) -> String {
+        match &app.ownership {
+            AppOwnership::Package { id } => format!(
+                "{} was installed by the package {id}. macOS records the receipt but offers no uninstall for it, so MacMaid will not remove the bundle behind the package manager's back",
+                app.name
+            ),
+            AppOwnership::Unknown => format!(
+                "MacMaid could not verify how {} was installed, so it will not remove it",
+                app.name
+            ),
+            _ => format!(
+                "{} can only be removed through a reviewed uninstall plan; nothing was removed",
+                app.name
+            ),
+        }
+    }
+}
+
+/// Cask tokens are restricted to a safe character set before they reach a command line.
+pub fn valid_cask_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 128
+        && token
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '@' | '+'))
+}
+
+/// `brew info --cask --json=v2 <token>` declares the artifacts it installs. Ownership is proven
+/// only when an `app` artifact's file name equals the installed bundle's file name.
+pub fn brew_json_declares_app(json: &str, token: &str, file_name: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return false;
+    };
+    let Some(casks) = value.get("casks").and_then(|value| value.as_array()) else {
+        return false;
+    };
+    casks.iter().any(|cask| {
+        let cask_token = cask.get("token").and_then(|value| value.as_str());
+        if cask_token != Some(token) {
+            return false;
+        }
+        cask.get("artifacts")
+            .and_then(|value| value.as_array())
+            .is_some_and(|artifacts| {
+                artifacts.iter().any(|artifact| {
+                    artifact
+                        .get("app")
+                        .and_then(|value| value.as_array())
+                        .is_some_and(|targets| {
+                            targets
+                                .iter()
+                                .filter_map(|target| target.as_str())
+                                .any(|target| {
+                                    let declared = Path::new(target)
+                                        .file_name()
+                                        .map(|name| name.to_string_lossy().to_string())
+                                        .unwrap_or_default();
+                                    declared.eq_ignore_ascii_case(file_name)
+                                })
+                        })
+                })
+            })
+    })
+}
+
+/// Map every `.app` artifact an installed-cask listing declares to its owning token.
+pub fn brew_list_json_app_map(json: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return map;
+    };
+    let Some(casks) = value.get("casks").and_then(|value| value.as_array()) else {
+        return map;
+    };
+    for cask in casks {
+        let Some(token) = cask.get("token").and_then(|value| value.as_str()) else {
+            continue;
+        };
+        let Some(artifacts) = cask.get("artifacts").and_then(|value| value.as_array()) else {
+            continue;
+        };
+        for artifact in artifacts {
+            let Some(targets) = artifact.get("app").and_then(|value| value.as_array()) else {
+                continue;
+            };
+            for target in targets.iter().filter_map(|target| target.as_str()) {
+                let declared = Path::new(target)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if !declared.is_empty() {
+                    map.entry(declared).or_insert_with(|| token.to_string());
+                }
+            }
+        }
+    }
+    map
+}
+
+/// `pkgutil --file-info <bundle>` names the package that installed the path, when one did.
+pub fn parse_pkgutil_owner(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|line| {
+        let (key, value) = line.trim().split_once(':')?;
+        (key.trim() == "pkgid" && !value.trim().is_empty()).then(|| value.trim().to_string())
+    })
+}
+
+/// True ownership evidence: `Ok(Some(id))` for a package-owned path, `Ok(None)` for a path no
+/// receipt claims, and `Err(())` when the query itself could not run.
+fn package_owner(bundle: &Path) -> Result<Option<String>, ()> {
+    let res = run_command(
+        "/usr/sbin/pkgutil",
+        &["--file-info", &bundle.to_string_lossy()],
+        Duration::from_secs(10),
+        None,
+    );
+    if !res.succeeded() {
+        return Err(());
+    }
+    Ok(parse_pkgutil_owner(&res.stdout))
 }
 
 fn normalize_app_key(value: &str) -> String {
@@ -398,7 +648,68 @@ fn read_bundle_id(bundle: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_app_key;
+    use super::{
+        brew_json_declares_app, brew_list_json_app_map, normalize_app_key, parse_pkgutil_owner,
+        valid_cask_token,
+    };
+
+    #[test]
+    fn cask_artifact_must_match_the_bundle_file_name() {
+        let json = r#"{"casks":[{"token":"google-chrome","artifacts":[{"app":["Google Chrome.app"]},{"binary":["Google Chrome"]}]}]}"#;
+        assert!(brew_json_declares_app(
+            json,
+            "google-chrome",
+            "Google Chrome.app"
+        ));
+        assert!(!brew_json_declares_app(
+            json,
+            "google-chrome",
+            "Chromium.app"
+        ));
+        assert!(!brew_json_declares_app(
+            json,
+            "other-cask",
+            "Google Chrome.app"
+        ));
+        assert!(!brew_json_declares_app(
+            "not json",
+            "google-chrome",
+            "Google Chrome.app"
+        ));
+    }
+
+    #[test]
+    fn a_cask_listing_maps_artifact_names_to_tokens() {
+        let json = r#"{"casks":[{"token":"iterm2","artifacts":[{"app":["iTerm.app"]}]},{"token":"google-chrome","artifacts":[{"app":["Google Chrome.app"]}]},{"token":"no-artifact"}]}"#;
+        let map = brew_list_json_app_map(json);
+        assert_eq!(map.get("iterm.app").map(String::as_str), Some("iterm2"));
+        assert_eq!(
+            map.get("google chrome.app").map(String::as_str),
+            Some("google-chrome")
+        );
+        assert!(!map.contains_key("no-artifact"));
+    }
+
+    #[test]
+    fn pkgutil_output_names_the_owning_package() {
+        let owned = "volume: /\npath: /Applications/Foo.app\npkgid: com.vendor.foo\n";
+        assert_eq!(
+            parse_pkgutil_owner(owned),
+            Some("com.vendor.foo".to_string())
+        );
+        let unowned = "volume: /\npath: /Applications/Foo.app\n";
+        assert_eq!(parse_pkgutil_owner(unowned), None);
+    }
+
+    #[test]
+    fn cask_tokens_cannot_carry_a_command_line() {
+        for token in ["google-chrome", "font-fira-code", "1password@beta"] {
+            assert!(valid_cask_token(token), "{token} must be accepted");
+        }
+        for token in ["", "google chrome", "x; rm -rf /", "$(whoami)", "a\nb"] {
+            assert!(!valid_cask_token(token), "{token} must be rejected");
+        }
+    }
 
     #[test]
     fn cask_names_match_human_app_names() {

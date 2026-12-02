@@ -1,4 +1,4 @@
-use macmaid_core::apps::{AppComponent, InstalledApplication};
+use macmaid_core::apps::{AppComponent, AppOwnership, InstalledApplication};
 use macmaid_core::memory::ProcessInfo;
 use macmaid_core::models::{ActionType, CleanupAction, CleanupCategory, CleanupItem, RiskLevel};
 use macmaid_core::purge::ProjectArtifact;
@@ -114,6 +114,7 @@ fn test_authorization_extra_opt_in_required() {
         version: "1.0".into(),
         brew_cask: None,
         is_running: false,
+        ownership: AppOwnership::Unmanaged,
     };
     let comps = vec![AppComponent {
         path: "/Users/test/Library/Application Support/TestApp".into(),

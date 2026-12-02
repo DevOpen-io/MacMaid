@@ -1,10 +1,10 @@
 use crate::icons::{icon, icon_badge, Icon};
 use crate::scan_progress::ActiveScan;
-use crate::theme::ThemeMode;
+use crate::theme::{space, text, ThemeMode};
 use crate::views::sidebar::NavTab;
 use crate::views::widgets::{
-    badge_pill, card_frame, danger_gradient, gradient_button, page_header_with_icon,
-    rich_empty_state, safety_assurance_strip, scan_progress_indicator, segmented_bar,
+    badge_pill, card_frame, danger_button, item_label, page_header_with_icon, rich_empty_state,
+    safety_assurance_strip, scan_progress_indicator, segmented_bar, separator, split_footer,
 };
 use eframe::egui::{self, RichText};
 use macmaid_core::browser_storage::BrowserProfileReport;
@@ -35,7 +35,7 @@ pub fn render_browser_privacy_view(
 ) -> BrowserPrivacyAction {
     let mut action = BrowserPrivacyAction::None;
     let t = |key| translate(key, language);
-    let accent = NavTab::BrowserPrivacy.accent_color(theme);
+    let accent = theme.accent();
 
     if page_header_with_icon(
         ui,
@@ -90,57 +90,24 @@ pub fn render_browser_privacy_view(
         .map(|entry| entry.bytes)
         .sum();
 
-    card_frame(theme, 12).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "{} {} · {} {} · {}",
-                    human_bytes(selected_bytes),
-                    t("selected"),
-                    state.selected_cache_paths.len(),
-                    t("items"),
-                    t("Disposable caches")
-                ))
-                .strong()
-                .color(accent),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let can_clean = !state.selected_cache_paths.is_empty();
-                if gradient_button(
-                    ui,
-                    theme,
-                    t("Clean Browser Caches"),
-                    can_clean,
-                    danger_gradient(theme),
-                )
-                .clicked()
-                {
-                    action = BrowserPrivacyAction::StageClean(
-                        state
-                            .selected_cache_paths
-                            .iter()
-                            .map(PathBuf::from)
-                            .collect(),
-                    );
-                }
-                if ui.button(t("Select All")).clicked() {
-                    state.selected_cache_paths = state
-                        .reports
-                        .iter()
-                        .flat_map(|report| {
-                            report.cache_paths.iter().map(|entry| entry.path.clone())
-                        })
-                        .collect();
-                }
-                if ui.button(t("Deselect All")).clicked() {
-                    state.selected_cache_paths.clear();
-                }
-            });
-        });
+    ui.horizontal_wrapped(|ui| {
+        if ui.button(t("Select All")).clicked() {
+            state.selected_cache_paths = state
+                .reports
+                .iter()
+                .flat_map(|report| report.cache_paths.iter().map(|entry| entry.path.clone()))
+                .collect();
+        }
+        if ui.button(t("Deselect All")).clicked() {
+            state.selected_cache_paths.clear();
+        }
     });
+    ui.add_space(space::SM);
 
-    ui.add_space(10.0);
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    let has_reports = !state.reports.is_empty();
+    let (content_rect, footer_rect) = split_footer(ui, 76.0);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+        egui::ScrollArea::vertical().show(ui, |ui| {
         for report in &state.reports {
             card_frame(theme, 12).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -321,6 +288,55 @@ pub fn render_browser_privacy_view(
             ui.add_space(8.0);
         }
     });
+    });
+
+    if has_reports {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
+            separator(ui, theme);
+            ui.add_space(space::MD);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can_clean = !state.selected_cache_paths.is_empty();
+                    if danger_button(ui, theme, t("Clean Browser Caches"), can_clean).clicked() {
+                        action = BrowserPrivacyAction::StageClean(
+                            state
+                                .selected_cache_paths
+                                .iter()
+                                .map(PathBuf::from)
+                                .collect(),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} {} · {} {}",
+                                        human_bytes(selected_bytes),
+                                        t("selected"),
+                                        state.selected_cache_paths.len(),
+                                        item_label(state.selected_cache_paths.len(), language)
+                                    ))
+                                    .size(text::BODY)
+                                    .strong()
+                                    .color(theme.text_primary()),
+                                )
+                                .truncate(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(t("Disposable caches"))
+                                        .size(text::META)
+                                        .color(theme.text_secondary()),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                });
+            });
+        });
+    }
 
     action
 }

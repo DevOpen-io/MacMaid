@@ -6,7 +6,7 @@
 //! touches a real bundle except the explicitly selected read-only probe at the bottom.
 
 use eframe::egui::{self, epaint, Color32, Rect, Vec2};
-use macmaid_core::apps::InstalledApplication;
+use macmaid_core::apps::{AppOwnership, InstalledApplication};
 use macmaid_core::i18n::Language;
 use macmaid_gui::app_icons::{
     app_icon, read_bundle_icon, AppIconCache, BundleIconPixels, DETAIL_ICON_SIZE,
@@ -24,6 +24,7 @@ fn application(name: &str, path: &str) -> InstalledApplication {
         bytes: 1024 * 1024,
         brew_cask: None,
         is_running: false,
+        ownership: AppOwnership::Unmanaged,
     }
 }
 

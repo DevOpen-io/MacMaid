@@ -1,11 +1,12 @@
 use crate::app_icons::{read_bundle_icon, BundleIconPixels};
 use crate::branding::BrandedLogo;
+use crate::icons::{icon, Icon};
 use crate::modals::review_modal::{render_review_modal, ModalAction, ReviewModalState};
 use crate::scan_progress::{
     duplicate_processed, duplicate_stage, purge_stage, ProgressThrottle, ScanProgress,
     ScanProgressRegistry, ScanScope, PROGRESS_MIN_INTERVAL,
 };
-use crate::theme::ThemeMode;
+use crate::theme::{metrics, text, ThemeMode};
 use crate::treemap_cache::{
     listing_from_directory, TreemapListing, TreemapSessionCache, TreemapStoreOutcome,
 };
@@ -38,7 +39,7 @@ use crate::views::treemap::{
     render_treemap_view, TreemapAction, TreemapListingPolicy, TreemapScanDecision, TreemapViewState,
 };
 use crate::views::widgets::status_banner;
-use eframe::egui;
+use eframe::egui::{self, RichText, Stroke};
 use macmaid_core::analyzer::{EntryMeasurement, IncrementalAnalyzer};
 use macmaid_core::apps::{AppComponent, ApplicationManager, InstalledApplication};
 use macmaid_core::browser_storage::{BrowserProfileReport, BrowserStorageInspector};
@@ -1605,21 +1606,61 @@ impl eframe::App for MacMaidGuiApp {
         let previous_theme = self.theme_mode;
         let logo = self.logo.texture();
 
-        // The module backdrop is painted first, on the background layer, so the frosted sidebar
-        // and the glass cards are laid over it.
-        crate::effects::paint_backdrop(
-            &ctx.layer_painter(egui::LayerId::background()),
-            ctx.screen_rect(),
-            &self.theme_mode,
-            self.current_tab,
-        );
+        // The shared Pure shell: one top bar, a flat monochrome sidebar and the content column.
+        egui::TopBottomPanel::top("macmaid_topbar")
+            .exact_height(metrics::HEADER_HEIGHT)
+            .frame(
+                egui::Frame::NONE
+                    .fill(self.theme_mode.bg())
+                    .inner_margin(egui::Margin::symmetric(metrics::CONTENT_PADDING_X as i8, 0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        icon(ui, Icon::Shield, self.theme_mode.text_secondary(), 13.0);
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(self.t("Local Processing"))
+                                .size(text::META)
+                                .color(self.theme_mode.text_secondary()),
+                        );
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("MacMaid")
+                                    .size(text::META)
+                                    .color(self.theme_mode.text_secondary()),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("/")
+                                    .size(text::META)
+                                    .color(self.theme_mode.text_secondary()),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(self.current_tab.title(self.language))
+                                    .size(text::META)
+                                    .strong()
+                                    .color(self.theme_mode.text_primary()),
+                            );
+                        });
+                    });
+                });
+                let line_y = ui.max_rect().bottom() - 0.5;
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    line_y,
+                    Stroke::new(1.0_f32, self.theme_mode.separator_color()),
+                );
+            });
+
         egui::SidePanel::left("macmaid_sidebar")
             .resizable(false)
             .exact_width(SIDEBAR_WIDTH)
             .frame(
                 egui::Frame::NONE
                     .fill(self.theme_mode.sidebar_bg())
-                    .inner_margin(egui::Margin::symmetric(12, 0)),
+                    .inner_margin(egui::Margin::symmetric(14, 0)),
             )
             .show(ctx, |ui| {
                 render_sidebar_with_status(
@@ -1638,11 +1679,12 @@ impl eframe::App for MacMaidGuiApp {
         self.resume_treemap_refresh(ctx);
 
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(egui::Color32::TRANSPARENT)
-                    .inner_margin(egui::Margin::symmetric(22, 18)),
-            )
+            .frame(egui::Frame::NONE.fill(self.theme_mode.bg()).inner_margin(
+                egui::Margin::symmetric(
+                    metrics::CONTENT_PADDING_X as i8,
+                    metrics::CONTENT_PADDING_Y as i8,
+                ),
+            ))
             .show(ctx, |ui| {
                 if let Some((message, is_error)) = self.global_status.clone() {
                     if status_banner(ui, &self.theme_mode, &message, is_error, self.t("Dismiss")) {

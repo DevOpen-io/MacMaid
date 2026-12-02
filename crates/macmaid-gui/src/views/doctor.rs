@@ -2,8 +2,8 @@ use crate::icons::{icon, icon_badge, Icon};
 use crate::theme::ThemeMode;
 use crate::views::sidebar::NavTab;
 use crate::views::widgets::{
-    badge_pill, card_frame, danger_gradient, gradient_button, metric_card, page_header_with_icon,
-    segmented_bar, selection_button, trailing_label,
+    badge_pill, card_frame, danger_button, metric_card, page_header_with_icon, segmented_bar,
+    selection_button, trailing_label,
 };
 use eframe::egui::{self, RichText};
 use macmaid_core::doctor::DiagnosticCheck;
@@ -45,7 +45,7 @@ pub fn render_doctor_view(
 ) -> DoctorAction {
     let mut action = DoctorAction::None;
     let t = |key| translate(key, language);
-    let accent = NavTab::HealthDoctor.accent_color(theme);
+    let accent = theme.accent();
 
     if page_header_with_icon(
         ui,
@@ -72,7 +72,7 @@ pub fn render_doctor_view(
                         &mut cols[0],
                         theme,
                         Icon::HardDrive,
-                        theme.teal(),
+                        theme.text_secondary(),
                         t("Volume Space"),
                         &format!("{} {}", human_bytes(disk.available_bytes), t("Free")),
                         &format!(
@@ -122,7 +122,7 @@ pub fn render_doctor_view(
                         ui,
                         theme,
                         &[
-                            (used_frac, theme.teal(), &used_tip),
+                            (used_frac, theme.text_secondary(), &used_tip),
                             (free_frac, theme.elevated_bg(), &free_tip),
                         ],
                         8.0,
@@ -208,8 +208,8 @@ pub fn render_doctor_view(
                 icon_badge(
                     ui,
                     Icon::History,
-                    theme.indigo().gamma_multiply(0.16),
-                    theme.indigo(),
+                    theme.accent().gamma_multiply(0.16),
+                    theme.accent(),
                     26.0,
                 );
                 ui.label(
@@ -218,14 +218,8 @@ pub fn render_doctor_view(
                         .size(14.5),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if gradient_button(
-                        ui,
-                        theme,
-                        t("Thin Snapshots"),
-                        !state.snapshots.is_empty(),
-                        danger_gradient(theme),
-                    )
-                    .clicked()
+                    if danger_button(ui, theme, t("Thin Snapshots"), !state.snapshots.is_empty())
+                        .clicked()
                     {
                         action = DoctorAction::StageThinSnapshots(state.target_gb);
                     }
@@ -260,7 +254,7 @@ pub fn render_doctor_view(
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                icon(ui, Icon::HardDrive, theme.indigo(), 13.0);
+                                icon(ui, Icon::HardDrive, theme.accent(), 13.0);
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&snapshot.name).size(11.5).strong(),

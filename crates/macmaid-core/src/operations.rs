@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-use crate::apps::{AppComponent, ApplicationManager, InstalledApplication};
+use crate::apps::{AppComponent, AppOwnership, ApplicationManager, InstalledApplication};
 use crate::browser_storage::BrowserStorageInspector;
 use crate::cleaner::{reject_trash_emptying_with_trash_moves, require_normal_user, Cleaner};
 use crate::developer::{DeveloperSection, DeveloperStorageCenter};
@@ -12,9 +12,9 @@ use crate::models::{
 };
 use crate::purge::{ProjectArtifact, ProjectPurgeManager};
 use crate::review::{
-    analyzer_trash_plan, cleanup_plan, developer_plan, downloads_trash_plan, duplicate_trash_plan,
-    large_files_trash_plan, process_plan, purge_plan, snapshot_plan, ReviewPlan, TrashPlanEntry,
-    AUTHORIZATION_MANAGER,
+    analyzer_trash_plan, application_plan, cleanup_plan, developer_plan, downloads_trash_plan,
+    duplicate_trash_plan, large_files_trash_plan, process_plan, purge_plan, snapshot_plan,
+    ReviewPlan, TrashPlanEntry, AUTHORIZATION_MANAGER,
 };
 use crate::safety::PathSafety;
 use crate::scanner::revalidate_cleanup_items;
@@ -63,6 +63,10 @@ enum OperationKind {
     },
     BrowserCaches {
         items: Vec<CleanupItem>,
+    },
+    Apps {
+        app: InstalledApplication,
+        components: Vec<AppComponent>,
     },
 }
 
@@ -155,14 +159,51 @@ impl OperationService {
         )
     }
 
-    /// Automated application removal stays fail-closed while no supported route proves which
-    /// package manager owns a bundle, so staging refuses before a review plan and token exist.
+    /// Stage an application removal only when ownership is proven and a supported route exists.
+    ///
+    /// - Homebrew-owned: the plan is permanent and execution runs `brew uninstall --cask`.
+    /// - App Store or unmanaged: the bundle and selected leftovers move to the Trash.
+    /// - Package-owned or unverified: refused before a review plan and token exist, because macOS
+    ///   has no supported uninstall for a pkg receipt and a guess could break the manager.
     pub fn stage_uninstall(
         &self,
-        app: InstalledApplication,
-        _components: Vec<AppComponent>,
+        mut app: InstalledApplication,
+        components: Vec<AppComponent>,
     ) -> Result<StagedOperation, String> {
-        Err(ApplicationManager::automated_uninstall_refusal(&app.name))
+        require_normal_user()?;
+        if !app.ownership.uninstall_supported() {
+            return Err(ApplicationManager::uninstall_refusal(&app));
+        }
+        let verified = match &app.ownership {
+            AppOwnership::Homebrew { token } => {
+                if !crate::apps::valid_cask_token(token) {
+                    return Err("invalid Homebrew cask token; nothing was staged".into());
+                }
+                ApplicationManager::verify_ownership(&app)
+            }
+            _ => ApplicationManager::verify_ownership(&app),
+        };
+        if verified != app.ownership {
+            return Err(format!(
+                "{} ownership no longer matches the reviewed decision; nothing was staged",
+                app.name
+            ));
+        }
+        if ApplicationManager::application_is_running(&app) {
+            return Err(format!(
+                "{} is running; close it before reviewing its uninstall",
+                app.name
+            ));
+        }
+        let bundle = ApplicationManager::validate_app_bundle(std::path::Path::new(&app.path), &app)
+            .map_err(|error| error.to_string())?;
+        for component in &components {
+            ApplicationManager::validate_app_component(std::path::Path::new(&component.path))
+                .map_err(|error| error.to_string())?;
+        }
+        app.path = bundle.to_string_lossy().to_string();
+        let plan = application_plan(&app, &components);
+        self.stage(plan, OperationKind::Apps { app, components })
     }
 
     pub fn stage_purge(&self, artifacts: Vec<ProjectArtifact>) -> Result<StagedOperation, String> {
@@ -560,6 +601,9 @@ impl OperationService {
                         .details
                         .push(format!("Restored: {}", restored.display()));
                 }
+                OperationKind::Apps { app, components } => {
+                    execute_application_uninstall(&self.cleaner, &app, &components, &mut report)?;
+                }
                 OperationKind::BrowserCaches { items } => {
                     let requested_paths = items
                         .iter()
@@ -599,6 +643,134 @@ impl OperationService {
         }
 
         Ok(report)
+    }
+}
+
+/// Execute the reviewed application route. Ownership, the running state and every path are
+/// re-established now: a bundle whose manager claim changed is never removed on the old decision,
+/// and a manager-owned bundle never falls back to a raw Trash move.
+fn execute_application_uninstall(
+    cleaner: &Cleaner,
+    app: &InstalledApplication,
+    components: &[AppComponent],
+    report: &mut OperationReport,
+) -> Result<(), String> {
+    let verified = ApplicationManager::verify_ownership(app);
+    if verified != app.ownership {
+        return Err(format!(
+            "{} ownership changed since review; nothing was removed",
+            app.name
+        ));
+    }
+    if ApplicationManager::application_is_running(app) {
+        return Err(format!("{} is running; nothing was removed", app.name));
+    }
+    match &app.ownership {
+        AppOwnership::Homebrew { token } => {
+            if !crate::apps::valid_cask_token(token) {
+                return Err("invalid Homebrew cask token; nothing was removed".into());
+            }
+            let brew = crate::system::which("brew").ok_or_else(|| {
+                "Homebrew is no longer available; nothing was removed".to_string()
+            })?;
+            let result = crate::system::run_command(
+                &brew.to_string_lossy(),
+                &["uninstall", "--cask", token],
+                std::time::Duration::from_secs(600),
+                None,
+            );
+            if !result.succeeded() {
+                let detail = result.stderr.trim();
+                return Err(if detail.is_empty() {
+                    format!("Homebrew could not uninstall the cask {token}")
+                } else {
+                    format!("Homebrew could not uninstall the cask {token}: {detail}")
+                });
+            }
+            report.processed_bytes = report.processed_bytes.saturating_add(app.bytes);
+            // The manager deleted the files; nothing is waiting in the Trash.
+            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(app.bytes);
+            report.removed_entries.push(RemovedEntryRecord {
+                path: PathBuf::from(&app.path),
+                bytes: app.bytes,
+                moved_to_trash: false,
+            });
+            report
+                .details
+                .push(format!("Homebrew cask uninstalled: {token}"));
+            // The plan also lists the reviewed leftovers. The manager removes the app; the
+            // selected components still move to the Trash exactly as reviewed.
+            for component in components {
+                let path = std::path::Path::new(&component.path);
+                match cleaner.move_reviewed_item_to_trash(
+                    path,
+                    ApplicationManager::validate_app_component,
+                    Some(component.bytes),
+                ) {
+                    Ok(_) => {
+                        report.processed_bytes =
+                            report.processed_bytes.saturating_add(component.bytes);
+                        report.trashed_bytes = report.trashed_bytes.saturating_add(component.bytes);
+                        report.removed_entries.push(RemovedEntryRecord {
+                            path: path.to_path_buf(),
+                            bytes: component.bytes,
+                            moved_to_trash: true,
+                        });
+                    }
+                    Err(error) => {
+                        report.failed += 1;
+                        report.details.push(format!("{}: {error}", component.label));
+                    }
+                }
+            }
+            Ok(())
+        }
+        AppOwnership::Unmanaged | AppOwnership::AppStore => {
+            let bundle_path =
+                ApplicationManager::validate_app_bundle(std::path::Path::new(&app.path), app)
+                    .map_err(|error| error.to_string())?;
+            cleaner
+                .move_reviewed_item_to_trash(
+                    &bundle_path,
+                    |path| ApplicationManager::validate_app_bundle(path, app),
+                    Some(app.bytes),
+                )
+                .map_err(|error| format!("{}: {error}", app.name))?;
+            report.processed_bytes = report.processed_bytes.saturating_add(app.bytes);
+            report.trashed_bytes = report.trashed_bytes.saturating_add(app.bytes);
+            report.removed_entries.push(RemovedEntryRecord {
+                path: bundle_path.clone(),
+                bytes: app.bytes,
+                moved_to_trash: true,
+            });
+            for component in components {
+                let path = std::path::Path::new(&component.path);
+                match cleaner.move_reviewed_item_to_trash(
+                    path,
+                    ApplicationManager::validate_app_component,
+                    Some(component.bytes),
+                ) {
+                    Ok(_) => {
+                        report.processed_bytes =
+                            report.processed_bytes.saturating_add(component.bytes);
+                        report.trashed_bytes = report.trashed_bytes.saturating_add(component.bytes);
+                        report.removed_entries.push(RemovedEntryRecord {
+                            path: path.to_path_buf(),
+                            bytes: component.bytes,
+                            moved_to_trash: true,
+                        });
+                    }
+                    Err(error) => {
+                        report.failed += 1;
+                        report.details.push(format!("{}: {error}", component.label));
+                    }
+                }
+            }
+            Ok(())
+        }
+        AppOwnership::Package { .. } | AppOwnership::Unknown => {
+            Err(ApplicationManager::uninstall_refusal(app))
+        }
     }
 }
 

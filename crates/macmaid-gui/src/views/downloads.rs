@@ -3,8 +3,9 @@ use crate::scan_progress::ActiveScan;
 use crate::theme::ThemeMode;
 use crate::views::sidebar::NavTab;
 use crate::views::widgets::{
-    badge_pill, card_frame, page_header_with_icon, rich_empty_state, row_frame,
-    scan_progress_indicator, segmented_bar, selection_button, summary_bar, trailing_label,
+    badge_pill, card_frame, item_label, page_header_with_icon, rich_empty_state, row_frame,
+    scan_progress_indicator, segmented_bar, selection_button, split_footer, summary_bar,
+    trailing_label,
 };
 use eframe::egui::{self, RichText};
 use macmaid_core::i18n::{translate, Language};
@@ -73,7 +74,7 @@ pub fn render_smart_downloads_view(
 ) -> SmartDownloadsAction {
     let mut action = SmartDownloadsAction::None;
     let t = |key| translate(key, language);
-    let accent = NavTab::SmartDownloads.accent_color(theme);
+    let accent = theme.accent();
 
     if page_header_with_icon(
         ui,
@@ -149,7 +150,7 @@ pub fn render_smart_downloads_view(
             DownloadTab::Duplicates,
             t("Verified copies (same name and content)"),
             &report.duplicates,
-            theme.purple(),
+            theme.accent(),
         ),
     ];
 
@@ -197,24 +198,6 @@ pub fn render_smart_downloads_view(
     };
     let selected_bytes = total_selected_download_bytes(report, &state.selected_paths);
 
-    if summary_bar(
-        ui,
-        theme,
-        &format!(
-            "{} {} · {} {}",
-            human_bytes(selected_bytes),
-            t("selected"),
-            state.selected_paths.len(),
-            t("items")
-        ),
-        t("All Subtabs Selected"),
-        t("Move to Trash"),
-        !state.selected_paths.is_empty(),
-    ) {
-        action = SmartDownloadsAction::StageTrash(
-            state.selected_paths.iter().map(PathBuf::from).collect(),
-        );
-    }
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
         if ui.button(t("Select Safe Cleanable")).clicked() {
@@ -237,76 +220,104 @@ pub fn render_smart_downloads_view(
     });
     ui.add_space(8.0);
 
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        if items.is_empty() {
-            rich_empty_state(
-                ui,
-                theme,
-                Icon::CheckCircle,
-                theme.success(),
-                t("No files in this category."),
-                "",
-                false,
-            );
-            return;
-        }
-        for item in items {
-            let mut checked = state.selected_paths.contains(&item.path);
-            row_frame(theme, 10).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut checked, "").changed() {
-                        if checked {
-                            state.selected_paths.insert(item.path.clone());
-                        } else {
-                            state.selected_paths.remove(&item.path);
+    let (content_rect, footer_rect) = split_footer(ui, 76.0);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if items.is_empty() {
+                rich_empty_state(
+                    ui,
+                    theme,
+                    Icon::CheckCircle,
+                    theme.success(),
+                    t("No files in this category."),
+                    "",
+                    false,
+                );
+                return;
+            }
+            for item in items {
+                let mut checked = state.selected_paths.contains(&item.path);
+                row_frame(theme, 10).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut checked, "").changed() {
+                            if checked {
+                                state.selected_paths.insert(item.path.clone());
+                            } else {
+                                state.selected_paths.remove(&item.path);
+                            }
                         }
-                    }
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    trailing_label(
-                                        ui,
-                                        RichText::new(human_bytes(item.size))
-                                            .color(accent)
-                                            .strong(),
-                                    );
-                                    badge_pill(
-                                        ui,
-                                        theme.surface_subtle(),
-                                        theme.text_secondary(),
-                                        &format!("{} {}", item.age_days, t("days")),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&item.name).strong().size(12.5),
-                                                )
-                                                .truncate(),
-                                            );
-                                        },
-                                    );
-                                },
-                            );
-                        });
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&item.path)
-                                    .size(10.0)
-                                    .color(theme.text_secondary()),
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        trailing_label(
+                                            ui,
+                                            RichText::new(human_bytes(item.size))
+                                                .color(accent)
+                                                .strong(),
+                                        );
+                                        badge_pill(
+                                            ui,
+                                            theme.surface_subtle(),
+                                            theme.text_secondary(),
+                                            &format!("{} {}", item.age_days, t("days")),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&item.name)
+                                                            .strong()
+                                                            .size(12.5),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&item.path)
+                                        .size(10.0)
+                                        .color(theme.text_secondary()),
+                                )
+                                .truncate(),
                             )
-                            .truncate(),
-                        )
-                        .on_hover_text(&item.path);
+                            .on_hover_text(&item.path);
+                        });
                     });
                 });
-            });
-            ui.add_space(4.0);
-        }
+                ui.add_space(4.0);
+            }
+        });
     });
+
+    if !state.selected_paths.is_empty() || report.total_bytes > 0 {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
+            if summary_bar(
+                ui,
+                theme,
+                &format!(
+                    "{} {} · {} {}",
+                    human_bytes(selected_bytes),
+                    t("selected"),
+                    state.selected_paths.len(),
+                    item_label(state.selected_paths.len(), language)
+                ),
+                t("All Subtabs Selected"),
+                t("Move to Trash"),
+                !state.selected_paths.is_empty(),
+            ) {
+                action = SmartDownloadsAction::StageTrash(
+                    state.selected_paths.iter().map(PathBuf::from).collect(),
+                );
+            }
+        });
+    }
 
     action
 }
