@@ -3,8 +3,8 @@ use crate::scan_progress::ActiveScan;
 use crate::theme::ThemeMode;
 use crate::views::sidebar::NavTab;
 use crate::views::widgets::{
-    badge_pill, card_frame, danger_gradient, gradient_button, page_header_with_icon,
-    rich_empty_state, safety_assurance_strip, scan_progress_indicator, segmented_bar,
+    badge_pill, card_frame, danger_button, page_header_with_icon, rich_empty_state,
+    safety_assurance_strip, scan_progress_indicator, segmented_bar,
 };
 use eframe::egui::{self, RichText};
 use macmaid_core::developer::DeveloperSection;
@@ -35,7 +35,7 @@ pub fn render_developer_view(
 ) -> DeveloperStorageAction {
     let mut action = DeveloperStorageAction::None;
     let t = |key| translate(key, language);
-    let accent = NavTab::DeveloperStorage.accent_color(theme);
+    let accent = theme.accent();
 
     if page_header_with_icon(
         ui,
@@ -133,7 +133,7 @@ pub fn render_developer_view(
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let can_clean = section.cleanable && section.bytes > 0;
-                        if gradient_button(ui, theme, t("Clean"), can_clean, danger_gradient(theme))
+                        if danger_button(ui, theme, t("Clean"), can_clean)
                             .clicked()
                         {
                             action = DeveloperStorageAction::StageClean(section.clone());

@@ -2,7 +2,7 @@
 mod redesigned_fixtures;
 
 use eframe::egui::{self, epaint, Pos2, Rect, Vec2};
-use macmaid_core::apps::InstalledApplication;
+use macmaid_core::apps::{AppOwnership, InstalledApplication};
 use macmaid_core::doctor::DiagnosticCheck;
 use macmaid_core::i18n::{translate, Language};
 use macmaid_core::memory::ProcessInfo;
@@ -523,6 +523,7 @@ fn app_uninstaller_click_emits_async_select_app_action() {
             bytes: 120_000_000,
             brew_cask: None,
             is_running: false,
+            ownership: AppOwnership::Unmanaged,
         }],
         ..Default::default()
     };
@@ -918,7 +919,9 @@ fn every_gui_translation_key_has_turkish_entry() {
 
     assert!(!keys.is_empty(), "expected extracted GUI translation keys");
     let identical_terms: HashSet<&'static str> =
-        ["CPU", "PID", "Flutter / Dart"].into_iter().collect();
+        ["CPU", "PID", "Flutter / Dart", "Homebrew", "App Store"]
+            .into_iter()
+            .collect();
     let mut missing: Vec<String> = keys
         .into_iter()
         .filter(|key| !identical_terms.contains(key.as_str()))

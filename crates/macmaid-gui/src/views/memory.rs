@@ -46,7 +46,7 @@ pub fn render_memory_view(
 ) -> MemoryAction {
     let mut action = MemoryAction::None;
     let t = |key| translate(key, language);
-    let accent = NavTab::MemoryManagement.accent_color(theme);
+    let accent = theme.accent();
 
     if page_header_with_icon(
         ui,
@@ -71,7 +71,11 @@ pub fn render_memory_view(
                 t("Protected macOS Services Locked"),
             ),
             (Icon::Shield, accent, t("PID Reuse Guard Active")),
-            (Icon::Info, theme.teal(), t("Graceful SIGTERM Only")),
+            (
+                Icon::Info,
+                theme.text_secondary(),
+                t("Graceful SIGTERM Only"),
+            ),
         ],
     );
 

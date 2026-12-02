@@ -2,8 +2,10 @@
 name = "macmaid-gui"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Pure Rust native desktop GUI for MacMaid using eframe/egui"
 
 [lib]

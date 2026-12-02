@@ -6,12 +6,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.21.0"
+version = "0.23.0"
 edition = "2021"
 rust-version = "1.87"
 authors = ["DevOpen.io <contact@devopen.io>"]
 license = "MIT"
-homepage = "https://github.com/DevOpen-io/MacMaid"
 repository = "https://github.com/DevOpen-io/MacMaid"
 
 [workspace.dependencies]

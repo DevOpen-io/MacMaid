@@ -1,12 +1,12 @@
-use crate::icons::{icon_badge, Icon};
 use crate::scan_progress::ActiveScan;
 use crate::theme::ThemeMode;
 use crate::treemap_cache::{TreemapListing, TreemapPatchOutcome, TreemapSessionCache};
 use crate::treemap_layout::{
     compute_treemap_layout, TreemapCategory, TreemapRect, TREEMAP_MAX_RECTANGLES,
 };
-use crate::views::sidebar::NavTab;
-use crate::views::widgets::{card_frame, gradient_button, scan_progress_indicator, trailing_label};
+use crate::views::widgets::{
+    card_frame, item_label, primary_button, quiet_button, scan_progress_indicator, trailing_label,
+};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use macmaid_core::analyzer::{DirectoryEntry, EntryMeasurement, MeasurementState};
 use macmaid_core::i18n::{translate, Language};
@@ -397,7 +397,13 @@ fn fitted_text(text: &str, max_width: f32, measure: impl Fn(&str) -> Vec2) -> St
 /// size line is dropped when the tile is too short for two lines or when an incomplete measurement
 /// cannot fit its marker beside its number, and the full name and size stay available in the card
 /// below the canvas.
-fn paint_tile_label(painter: &egui::Painter, rect: Rect, name: &str, size: &TileSizeLine) {
+fn paint_tile_label(
+    painter: &egui::Painter,
+    rect: Rect,
+    name: &str,
+    size: &TileSizeLine,
+    text_color: Color32,
+) {
     let max_width = rect.width() - TILE_LABEL_SIDE_INSET * 2.0;
     let max_height = rect.height() - TILE_LABEL_TOP_INSET - TILE_LABEL_BOTTOM_INSET;
     if max_width <= 0.0 || max_height <= 0.0 {
@@ -406,7 +412,7 @@ fn paint_tile_label(painter: &egui::Painter, rect: Rect, name: &str, size: &Tile
     let font = egui::FontId::proportional(TILE_LABEL_FONT_SIZE);
     let measure = |text: &str| {
         painter
-            .layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE)
+            .layout_no_wrap(text.to_owned(), font.clone(), text_color)
             .size()
     };
     let fitted_name = fitted_text(name, max_width, measure);
@@ -415,16 +421,16 @@ fn paint_tile_label(painter: &egui::Painter, rect: Rect, name: &str, size: &Tile
         let galley = painter.layout_no_wrap(
             format!("{fitted_name}\n{fitted_size}"),
             font.clone(),
-            Color32::WHITE,
+            text_color,
         );
         if galley.size().y <= max_height {
-            painter.galley(position, galley, Color32::WHITE);
+            painter.galley(position, galley, text_color);
             return;
         }
     }
     let galley = painter.layout_no_wrap(fitted_name, font, Color32::WHITE);
     if galley.size().y <= max_height {
-        painter.galley(position, galley, Color32::WHITE);
+        painter.galley(position, galley, text_color);
     }
 }
 
@@ -444,17 +450,33 @@ pub fn undrawn_entries<'a>(
         .collect()
 }
 
+/// Linear interpolation between two colours, channel by channel.
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
 impl TreemapCategory {
-    fn color(self) -> Color32 {
-        match self {
-            Self::Folder => Color32::from_rgb(10, 132, 255),
-            Self::Media => Color32::from_rgb(191, 90, 242),
-            Self::Archive => Color32::from_rgb(255, 159, 10),
-            Self::Code => Color32::from_rgb(48, 209, 88),
-            Self::Document => Color32::from_rgb(100, 210, 255),
-            Self::System => Color32::from_rgb(142, 142, 147),
-            Self::Other => Color32::from_rgb(172, 142, 104),
-        }
+    /// Monochrome tile shade: one hue, separated by depth so neighbouring tiles stay distinct
+    /// without introducing a second accent colour. Light appearance uses grey tiles with dark
+    /// labels; dark appearance lifts the same shades just above the background.
+    fn shade(self, theme: &ThemeMode) -> Color32 {
+        let level = match self {
+            Self::Folder => 1.0,
+            Self::Code => 0.88,
+            Self::Media => 0.78,
+            Self::Document => 0.68,
+            Self::Archive => 0.58,
+            Self::Other => 0.48,
+            Self::System => 0.38,
+        };
+        let target = if theme.is_dark() {
+            Color32::from_rgb(0x3C, 0x3C, 0x3C)
+        } else {
+            Color32::from_rgb(0xBD, 0xBD, 0xB8)
+        };
+        lerp_color(theme.selected_surface(), target, 1.0 - level)
     }
 }
 
@@ -468,104 +490,100 @@ pub fn render_treemap_view(
     let mut action = TreemapAction::None;
     let t = |key| translate(key, language);
 
-    let treemap_accent = NavTab::StorageTreemap.accent_color(theme);
-    card_frame(theme, 10).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            icon_badge(
-                ui,
-                Icon::Treemap,
-                treemap_accent.gamma_multiply(0.16),
-                treemap_accent,
-                22.0,
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new(t("Storage Treemap"))
+                    .size(27.0)
+                    .color(theme.text_primary()),
             );
-            ui.label(RichText::new(t("Storage Treemap")).size(18.0).strong());
-            ui.separator();
-            if gradient_button(
-                ui,
-                theme,
-                t("Scan Current"),
-                true,
-                crate::effects::module_gradient(
-                    crate::views::sidebar::NavTab::StorageTreemap,
-                    theme,
-                ),
-            )
-            .clicked()
-            {
+            ui.label(
+                RichText::new(t("Open a folder to inspect what occupies it."))
+                    .size(11.5)
+                    .color(theme.text_secondary()),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+            if primary_button(ui, theme, t("Scan Current"), true).clicked() {
                 action = TreemapAction::TriggerScan(state.current_path.clone());
             }
-            if ui.button(t("Scan Home")).clicked() {
+            ui.add_space(6.0);
+            if quiet_button(ui, theme, t("Scan Home"), true).clicked() {
                 let home = macmaid_core::safety::dirs_home().unwrap_or_else(|| PathBuf::from("."));
                 action = TreemapAction::TriggerScan(home);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // The scan progress strip above already animates; a second spinner would only
-                // repeat it.
-                let total: u64 = state.items.iter().map(|item| item.bytes).sum();
-                // While directories are still being measured the header is a subtotal, not the
-                // folder's size. A finished walk with unreadable descendants stays partial too.
-                let status = if state.items.is_measuring() {
-                    format!(" · {}", t("Subtotal"))
-                } else if state.items.is_partial() {
-                    format!(" · {}", t("Partial total"))
-                } else {
-                    String::new()
-                };
-                trailing_label(
-                    ui,
-                    RichText::new(format!(
-                        "{} {} · {}{}",
-                        state.items.len(),
-                        t("items"),
-                        human_bytes(total),
-                        status
-                    ))
-                    .color(theme.text_secondary())
-                    .size(11.0),
-                );
+        });
+    });
+    ui.add_space(16.0);
+
+    let total: u64 = state.items.iter().map(|item| item.bytes).sum();
+    let status = if state.items.is_measuring() {
+        format!(" · {}", t("Subtotal"))
+    } else if state.items.is_partial() {
+        format!(" · {}", t("Partial total"))
+    } else {
+        String::new()
+    };
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            trailing_label(
+                ui,
+                RichText::new(format!(
+                    "{} {} · {}{}",
+                    state.items.len(),
+                    item_label(state.items.len(), language),
+                    human_bytes(total),
+                    status
+                ))
+                .color(theme.text_secondary())
+                .size(10.5),
+            );
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let mut navigate_to = None;
+                for (index, path) in state.breadcrumbs.iter().enumerate() {
+                    let name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "/".into());
+                    let last = index + 1 == state.breadcrumbs.len();
+                    if last {
+                        ui.label(
+                            RichText::new(name)
+                                .size(11.5)
+                                .strong()
+                                .color(theme.text_primary()),
+                        );
+                    } else if ui
+                        .add(egui::Link::new(
+                            RichText::new(name).size(11.5).color(theme.text_secondary()),
+                        ))
+                        .clicked()
+                    {
+                        navigate_to = Some(index);
+                    }
+                    if !last {
+                        ui.label(RichText::new("›").size(11.5).color(theme.text_secondary()));
+                    }
+                }
+                if let Some(index) = navigate_to {
+                    if let Some(target) = state.breadcrumbs.get(index).cloned() {
+                        action = TreemapAction::Navigate(target);
+                    }
+                }
             });
         });
-        ui.add_space(5.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!("{}:", t("Path")))
-                    .size(10.5)
-                    .color(theme.text_secondary()),
-            );
-            let mut navigate_to = None;
-            for (index, path) in state.breadcrumbs.iter().enumerate() {
-                let name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "/".into());
-                let last = index + 1 == state.breadcrumbs.len();
-                if last {
-                    ui.label(RichText::new(name).size(11.0).strong());
-                } else if ui
-                    .add(egui::Link::new(RichText::new(name).size(11.0)))
-                    .clicked()
-                {
-                    navigate_to = Some(index);
-                }
-                if !last {
-                    ui.label(RichText::new("›").color(theme.text_secondary()));
-                }
-            }
-            if let Some(index) = navigate_to {
-                if let Some(target) = state.breadcrumbs.get(index).cloned() {
-                    action = TreemapAction::Navigate(target);
-                }
-            }
-        });
-        ui.add_space(2.0);
-        ui.label(
+    });
+    ui.add_space(2.0);
+    ui.add(
+        egui::Label::new(
             RichText::new(t(
                 "Folder sizes include their subfolders. Each listing counts shared hard links once, so tiles are shares of this folder and are not a guarantee of reclaimable space.",
             ))
             .size(10.0)
             .color(theme.text_secondary()),
-        );
-    });
+        )
+        .wrap(),
+    );
 
     scan_progress_indicator(ui, theme, progress, language);
     ui.add_space(8.0);
@@ -635,12 +653,16 @@ pub fn render_treemap_view(
                     drilldown = Some(item.path.clone());
                 }
             }
-            let base = item.category.color();
-            let alpha = if is_hovered || is_pinned { 225 } else { 165 };
+            let base = item.category.shade(theme);
+            let base = if is_hovered || is_pinned {
+                base.gamma_multiply(1.12)
+            } else {
+                base
+            };
             painter.rect(
                 rect.shrink(1.0),
                 CornerRadius::same(3),
-                Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha),
+                base,
                 if is_pinned {
                     Stroke::new(2.5_f32, Color32::WHITE)
                 } else if is_hovered {
@@ -652,7 +674,7 @@ pub fn render_treemap_view(
             );
             if item.w >= TILE_LABEL_MIN_WIDTH && item.h >= TILE_LABEL_MIN_HEIGHT {
                 let size = tile_size_line(item.bytes, item.state, language);
-                paint_tile_label(&painter, rect, &item.name, &size);
+                paint_tile_label(&painter, rect, &item.name, &size, theme.text_primary());
             }
         }
         state.hovered_item = hovered;

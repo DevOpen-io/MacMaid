@@ -1,7 +1,6 @@
 pub mod app;
 pub mod app_icons;
 pub mod branding;
-pub mod effects;
 pub mod fonts;
 pub mod icons;
 pub mod modals;

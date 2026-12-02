@@ -1,7 +1,7 @@
 //! Deterministic populated view state shared by the headless layout tests and the
 //! developer-only screenshot harness. Nothing here scans the real filesystem.
 
-use macmaid_core::apps::{AppComponent, InstalledApplication};
+use macmaid_core::apps::{AppComponent, AppOwnership, InstalledApplication};
 use macmaid_core::developer::DeveloperSection;
 use macmaid_core::duplicates::DuplicateGroup;
 use macmaid_core::large_files::LargeOldFile;
@@ -265,6 +265,11 @@ pub fn installed_applications() -> Vec<InstalledApplication> {
                     bytes,
                     brew_cask: brew_cask.map(str::to_string),
                     is_running,
+                    ownership: brew_cask
+                        .map(|token| AppOwnership::Homebrew {
+                            token: token.to_string(),
+                        })
+                        .unwrap_or(AppOwnership::Unmanaged),
                 }
             },
         )

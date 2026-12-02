@@ -1,11 +1,11 @@
-//! The desktop App Uninstaller must not offer an automated uninstall while the core cannot prove
-//! bundle ownership, and must say why in both languages.
+//! The desktop App Uninstaller may offer removal only when the core proved ownership, and must
+//! explain every refusal in both languages.
 //!
 //! Rendering is headless and inspects the painted `epaint` shapes, so nothing here scans a home
 //! directory, stages an operation or touches a real bundle.
 
 use eframe::egui::{self, epaint, Rect, Vec2};
-use macmaid_core::apps::{InstalledApplication, AUTOMATED_UNINSTALL_AVAILABLE};
+use macmaid_core::apps::{AppOwnership, InstalledApplication};
 use macmaid_core::i18n::{translate, Language};
 use macmaid_gui::theme::ThemeMode;
 use macmaid_gui::views::app_uninstaller::{
@@ -13,17 +13,25 @@ use macmaid_gui::views::app_uninstaller::{
 };
 
 const UNINSTALL_BUTTON: &str = "Uninstall Application";
-const UNAVAILABLE_REASON: &str = "Automated uninstall is unavailable because MacMaid cannot prove which package manager owns this application. Remove it with the tool that installed it.";
+const HOMEBREW_BUTTON: &str = "Uninstall with Homebrew";
+const UNVERIFIED_REASON: &str =
+    "MacMaid could not verify how this application was installed, so removal is unavailable.";
+const PKG_REASON: &str = "macOS has no supported uninstall for a pkg receipt, so MacMaid will not remove it behind the package manager's back.";
+const TRASH_NOTE: &str = "The bundle and selected leftovers move to Trash and remain recoverable.";
 
-fn selected_state() -> AppUninstallerViewState {
+fn state_with(ownership: AppOwnership, is_running: bool) -> AppUninstallerViewState {
     let app = InstalledApplication {
         name: "Ownership Fixture".into(),
         path: "/Applications/Ownership Fixture.app".into(),
         bundle_id: "com.example.ownership-fixture".into(),
         version: "1.0".into(),
         bytes: 1024 * 1024,
-        brew_cask: None,
-        is_running: false,
+        brew_cask: match &ownership {
+            AppOwnership::Homebrew { token } => Some(token.clone()),
+            _ => None,
+        },
+        is_running,
+        ownership,
     };
     AppUninstallerViewState {
         apps: vec![app],
@@ -74,11 +82,19 @@ impl Harness {
         (output, action)
     }
 
-    fn click_at(
+    fn click_label(
         &mut self,
         state: &mut AppUninstallerViewState,
-        position: egui::Pos2,
+        label: &str,
+        language: Language,
     ) -> AppUninstallerAction {
+        let (output, _) = self.frame(state, Vec::new());
+        let localized = translate(label, language);
+        let (_, rect) = painted_texts(&output)
+            .into_iter()
+            .find(|(text, _)| text == localized)
+            .unwrap_or_else(|| panic!("{localized} must be painted for a selected application"));
+        let position = rect.center();
         self.frame(
             state,
             vec![
@@ -133,46 +149,113 @@ fn painted_texts(output: &egui::FullOutput) -> Vec<(String, Rect)> {
     texts
 }
 
+fn painted_contains(output: &egui::FullOutput, needle: &str) -> bool {
+    painted_texts(output)
+        .iter()
+        .any(|(text, _)| text.contains(needle))
+}
+
 #[test]
-fn the_unavailable_uninstall_reason_is_painted_in_both_languages() {
-    const {
-        assert!(
-            !AUTOMATED_UNINSTALL_AVAILABLE,
-            "the core cannot prove bundle ownership, so the view must not offer automated uninstall"
-        );
-    }
+fn unmanaged_application_offers_a_reviewed_trash_uninstall() {
+    let mut harness = Harness::new(Language::English);
+    let mut state = state_with(AppOwnership::Unmanaged, false);
+    let (output, _) = harness.frame(&mut state, Vec::new());
+
+    assert!(
+        painted_contains(&output, translate(TRASH_NOTE, Language::English)),
+        "an unmanaged bundle must state that removal is recoverable"
+    );
+    assert!(
+        painted_contains(&output, UNINSTALL_BUTTON),
+        "an unmanaged bundle must offer the uninstall action"
+    );
+
+    let action = harness.click_label(&mut state, UNINSTALL_BUTTON, Language::English);
+    assert!(
+        matches!(action, AppUninstallerAction::StageUninstall { .. }),
+        "clicking the offered action must stage a reviewed uninstall"
+    );
+}
+
+#[test]
+fn homebrew_owned_application_offers_the_manager_route() {
+    let mut harness = Harness::new(Language::English);
+    let mut state = state_with(
+        AppOwnership::Homebrew {
+            token: "ownership-fixture".into(),
+        },
+        false,
+    );
+    let (output, _) = harness.frame(&mut state, Vec::new());
+
+    assert!(
+        painted_contains(&output, HOMEBREW_BUTTON),
+        "a Homebrew-owned bundle must name the manager route"
+    );
+    assert!(
+        painted_contains(&output, "brew uninstall --cask ownership-fixture"),
+        "the manager route must quote the exact cask command"
+    );
+
+    let action = harness.click_label(&mut state, HOMEBREW_BUTTON, Language::English);
+    assert!(
+        matches!(action, AppUninstallerAction::StageUninstall { .. }),
+        "a proven Homebrew bundle must stage a reviewed manager uninstall"
+    );
+}
+
+#[test]
+fn package_owned_application_refuses_in_both_languages() {
     for language in [Language::English, Language::Turkish] {
         let mut harness = Harness::new(language);
-        let mut state = selected_state();
-        let (output, _) = harness.frame(&mut state, Vec::new());
-        let texts = painted_texts(&output);
-
-        let reason = translate(UNAVAILABLE_REASON, language);
-        assert!(
-            texts.iter().any(|(text, _)| text == reason),
-            "the uninstaller must explain the disabled action in {language:?}: {reason}"
+        let mut state = state_with(
+            AppOwnership::Package {
+                id: "com.vendor.ownership-fixture".into(),
+            },
+            false,
         );
-        let button = translate(UNINSTALL_BUTTON, language);
+        let (output, _) = harness.frame(&mut state, Vec::new());
+
         assert!(
-            texts.iter().any(|(text, _)| text == button),
-            "the uninstall button stays visible in {language:?}"
+            painted_contains(&output, translate(PKG_REASON, language)),
+            "a package-owned bundle must explain the refusal in {language:?}"
+        );
+        assert!(
+            painted_contains(&output, "com.vendor.ownership-fixture"),
+            "the refusal must name the owning package in {language:?}"
+        );
+        let action = harness.click_label(&mut state, UNINSTALL_BUTTON, language);
+        assert!(
+            matches!(action, AppUninstallerAction::None),
+            "a package-owned bundle must never stage a removal in {language:?}"
         );
     }
 }
 
 #[test]
-fn clicking_the_uninstall_button_stages_no_operation() {
-    let mut harness = Harness::new(Language::English);
-    let mut state = selected_state();
-    let (output, _) = harness.frame(&mut state, Vec::new());
-    let (_, button_rect) = painted_texts(&output)
-        .into_iter()
-        .find(|(text, _)| text == UNINSTALL_BUTTON)
-        .expect("the uninstall button must be painted for a selected application");
+fn unverified_ownership_refuses_in_both_languages() {
+    for language in [Language::English, Language::Turkish] {
+        let mut harness = Harness::new(language);
+        let mut state = state_with(AppOwnership::Unknown, false);
+        let (output, _) = harness.frame(&mut state, Vec::new());
+        assert!(
+            painted_contains(&output, translate(UNVERIFIED_REASON, language)),
+            "unverified ownership must explain the refusal in {language:?}"
+        );
+        let action = harness.click_label(&mut state, UNINSTALL_BUTTON, language);
+        assert!(matches!(action, AppUninstallerAction::None));
+    }
+}
 
-    let action = harness.click_at(&mut state, button_rect.center());
+#[test]
+fn running_application_never_offers_uninstall() {
+    let mut harness = Harness::new(Language::English);
+    let mut state = state_with(AppOwnership::Unmanaged, true);
+    let (output, _) = harness.frame(&mut state, Vec::new());
+    assert!(painted_contains(&output, UNINSTALL_BUTTON));
+    let action = harness.click_label(&mut state, UNINSTALL_BUTTON, Language::English);
     assert!(
         matches!(action, AppUninstallerAction::None),
-        "a disabled uninstall button must never stage an uninstall"
+        "a running bundle must never stage a removal"
     );
 }

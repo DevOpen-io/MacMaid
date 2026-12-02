@@ -7,7 +7,7 @@
 #[path = "support/isolated_home.rs"]
 mod isolated_home;
 
-use macmaid_core::apps::{ApplicationManager, InstalledApplication};
+use macmaid_core::apps::{AppOwnership, ApplicationManager, InstalledApplication};
 use macmaid_core::cleaner::Cleaner;
 use macmaid_core::config::Config;
 use macmaid_core::duplicates::DuplicateGroup;
@@ -122,6 +122,7 @@ fn fake_application_bundle_cannot_be_staged() {
         bytes: 0,
         brew_cask: None,
         is_running: false,
+        ownership: AppOwnership::Unmanaged,
     };
     assert!(OperationService::new()
         .stage_uninstall(app, Vec::new())
@@ -129,24 +130,92 @@ fn fake_application_bundle_cannot_be_staged() {
 }
 
 #[test]
-fn reviewed_application_uninstall_is_refused_before_a_review_plan_exists() {
-    const TEST_NAME: &str = "reviewed_application_uninstall_is_refused_before_a_review_plan_exists";
+fn reviewed_unmanaged_application_stages_and_executes_once() {
+    const TEST_NAME: &str = "reviewed_unmanaged_application_stages_and_executes_once";
     if !isolated_home::run_in_child(TEST_NAME) {
         return;
     }
 
     let (bundle, app) = disposable_application();
-    let error = OperationService::new()
+    let staged = OperationService::new()
         .stage_uninstall(app.clone(), Vec::new())
-        .expect_err("automated application uninstall must never be staged");
-    assert_eq!(
-        error,
-        ApplicationManager::automated_uninstall_refusal(&app.name),
-        "staging must refuse because bundle ownership cannot be proven"
+        .expect("an unmanaged user bundle must stage a reviewed uninstall");
+    assert_eq!(staged.scope(), "apps");
+    assert!(
+        staged
+            .plan()
+            .items
+            .iter()
+            .any(|item| item.target == bundle.to_string_lossy()),
+        "the review plan must name the exact bundle"
     );
     assert!(
         bundle.join("Contents/Info.plist").is_file(),
-        "a refused staging must leave the reviewed bundle untouched"
+        "staging must not touch the bundle"
+    );
+
+    let report = OperationService::new()
+        .execute(staged, false)
+        .expect("the approved uninstall must run");
+    assert_eq!(report.scope, "apps");
+    assert!(
+        !bundle.exists(),
+        "the approved bundle must leave its original location"
+    );
+    assert!(
+        isolated_home::home()
+            .join(".Trash/Ownership Fixture.app")
+            .is_dir(),
+        "the bundle must be recoverable from the Trash"
+    );
+}
+
+#[test]
+fn package_owned_application_is_refused_with_the_package_id() {
+    const TEST_NAME: &str = "package_owned_application_is_refused_with_the_package_id";
+    if !isolated_home::run_in_child(TEST_NAME) {
+        return;
+    }
+
+    let (bundle, mut app) = disposable_application();
+    app.ownership = AppOwnership::Package {
+        id: "com.vendor.ownership-fixture".into(),
+    };
+    let error = OperationService::new()
+        .stage_uninstall(app, Vec::new())
+        .expect_err("a package-owned bundle must never stage a removal");
+    assert!(
+        error.contains("com.vendor.ownership-fixture"),
+        "the refusal must name the owning package: {error}"
+    );
+    assert!(
+        bundle.join("Contents/Info.plist").is_file(),
+        "a refused staging must leave the bundle untouched"
+    );
+}
+
+#[test]
+fn a_homebrew_claim_that_cannot_be_reverified_is_refused() {
+    const TEST_NAME: &str = "a_homebrew_claim_that_cannot_be_reverified_is_refused";
+    if !isolated_home::run_in_child(TEST_NAME) {
+        return;
+    }
+
+    let (bundle, mut app) = disposable_application();
+    app.ownership = AppOwnership::Homebrew {
+        token: "ownership-fixture".into(),
+    };
+    app.brew_cask = Some("ownership-fixture".into());
+    let error = OperationService::new()
+        .stage_uninstall(app, Vec::new())
+        .expect_err("a manager claim that cannot be proven now must be refused");
+    assert!(
+        error.contains("ownership no longer matches"),
+        "the refusal must name the ownership change: {error}"
+    );
+    assert!(
+        bundle.join("Contents/Info.plist").is_file(),
+        "a refused staging must leave the bundle untouched"
     );
 }
 
@@ -161,10 +230,9 @@ fn direct_application_uninstall_is_refused_before_any_removal() {
     let payload = bundle.join("Contents/MacOS/Ownership Fixture");
     let error = ApplicationManager::uninstall_app(&app, &[], true, &Cleaner::default())
         .expect_err("direct automated application uninstall must be refused");
-    assert_eq!(
-        error,
-        ApplicationManager::automated_uninstall_refusal(&app.name),
-        "direct execution must return the ownership refusal"
+    assert!(
+        error.contains("reviewed uninstall plan"),
+        "direct execution must point at the reviewed route: {error}"
     );
     assert_eq!(
         fs::read(&payload).expect("fixture payload"),
@@ -186,6 +254,8 @@ fn direct_application_uninstall_is_refused_before_any_removal() {
 /// removes it instead of failing an unrelated validation.
 fn disposable_application() -> (PathBuf, InstalledApplication) {
     let home = isolated_home::home();
+    // A real account always has this directory; the audit boundary refuses to run without it.
+    fs::create_dir_all(home.join("Library/Logs/MacMaid")).expect("audit directory");
     let bundle = home.join("Applications/Ownership Fixture.app");
     fs::create_dir_all(bundle.join("Contents/MacOS")).expect("bundle contents");
     fs::write(
@@ -213,6 +283,7 @@ fn disposable_application() -> (PathBuf, InstalledApplication) {
         bytes: macmaid_core::system::size_of(&bundle, None),
         brew_cask: None,
         is_running: false,
+        ownership: AppOwnership::Unmanaged,
     };
     (bundle, app)
 }

@@ -1,124 +1,75 @@
-use crate::icons::{icon, icon_badge, Icon};
+//! Reusable Pure components: page headers, section headings, list rows, buttons, checkboxes,
+//! metrics, safety notes, empty states, progress strips and the fixed action footer.
+//!
+//! Views compose these instead of styling individual widgets, so every screen shares the same
+//! spacing, typography and monochrome palette.
+
+use crate::icons::{icon, Icon};
 use crate::scan_progress::ActiveScan;
-use crate::theme::ThemeMode;
-use eframe::egui::{self, Color32, RichText};
+use crate::theme::{space, text, ThemeMode};
+use eframe::egui::{self, Color32, CornerRadius, Rect, Response, RichText, Sense, Stroke};
 use macmaid_core::i18n::{translate, Language};
 
-/// Glass card surface: translucent fill over the backdrop, rounded corners and a soft shadow,
-/// never an outline.
-pub fn card_frame(theme: &ThemeMode, inner_margin: i8) -> egui::Frame {
-    egui::Frame::NONE
-        .fill(theme.card_bg())
-        .corner_radius(theme.corner_radius_md())
-        .shadow(theme.card_shadow())
-        .inner_margin(inner_margin)
+/// Plain content frame. Pure uses spacing and separators instead of decorative cards, so this
+/// adds padding only.
+pub fn card_frame(_theme: &ThemeMode, inner_margin: i8) -> egui::Frame {
+    egui::Frame::NONE.inner_margin(inner_margin)
 }
 
-/// A button filled with a glowing left-to-right gradient. Disabled, it falls back to the quiet
-/// [`action_button`] look so an unavailable action never looks inviting.
-pub fn gradient_button(
+/// A row nested inside a section. Separators are painted by [`list_row`].
+pub fn row_frame(theme: &ThemeMode, inner_margin: i8) -> egui::Frame {
+    card_frame(theme, inner_margin)
+}
+
+/// A 1 px separator in the shared line colour.
+pub fn separator(ui: &mut egui::Ui, theme: &ThemeMode) {
+    let width = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 1.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(0), theme.separator_color());
+}
+
+/// Section heading: 14 pt, medium weight, one separator underneath.
+pub fn section_heading(ui: &mut egui::Ui, theme: &ThemeMode, title: &str) {
+    ui.label(
+        RichText::new(title)
+            .size(text::SECTION)
+            .strong()
+            .color(theme.text_primary()),
+    );
+}
+
+/// Section heading with a quiet trailing text action.
+pub fn section_heading_action(
     ui: &mut egui::Ui,
     theme: &ThemeMode,
-    label: &str,
+    title: &str,
+    action_label: &str,
     enabled: bool,
-    (start, end): (Color32, Color32),
-) -> egui::Response {
-    if !enabled {
-        return ui.add_enabled(false, action_button(theme, label, false, start));
-    }
-    // Reserve a slot below the button so the gradient is painted underneath its text.
-    let glow_slot = ui.painter().add(egui::Shape::Noop);
-    let fill_slot = ui.painter().add(egui::Shape::Noop);
-    let button = egui::Button::new(RichText::new(label).color(Color32::WHITE).strong())
-        .fill(Color32::TRANSPARENT)
-        .stroke(egui::Stroke::NONE)
-        .min_size(egui::vec2(0.0, 28.0));
-    let response = ui.add(button);
-    let rect = response.rect;
-    let lift = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("lift"), response.hovered(), 0.15);
-    let glow = egui::Shape::Vec(glow_shapes(rect, 9.0, start, 0.30 + 0.25 * lift));
-    ui.painter().set(glow_slot, glow);
-    let (left, right) = if response.is_pointer_button_down_on() {
-        (
-            crate::effects::lerp_color(start, Color32::BLACK, 0.15),
-            crate::effects::lerp_color(end, Color32::BLACK, 0.15),
-        )
-    } else {
-        (
-            crate::effects::lerp_color(start, Color32::WHITE, 0.10 * lift),
-            crate::effects::lerp_color(end, Color32::WHITE, 0.10 * lift),
-        )
-    };
-    ui.painter().set(
-        fill_slot,
-        crate::effects::gradient_rounded_rect_shape(rect, 9.0, left, right),
-    );
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response
+) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            clicked = ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new(
+                        RichText::new(action_label)
+                            .size(text::META)
+                            .color(theme.text_primary()),
+                    )
+                    .frame(false),
+                )
+                .clicked();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                section_heading(ui, theme, title);
+            });
+        });
+    });
+    clicked
 }
 
-/// The layered translucent rectangles of a soft glow, as shapes for a reserved slot.
-fn glow_shapes(rect: egui::Rect, radius: f32, color: Color32, strength: f32) -> Vec<egui::Shape> {
-    const LAYERS: usize = 5;
-    (1..=LAYERS)
-        .rev()
-        .map(|layer| {
-            let t = layer as f32 / LAYERS as f32;
-            let grow = 1.5 + t * 8.0;
-            egui::Shape::rect_filled(
-                rect.expand(grow),
-                egui::CornerRadius::same((radius + grow).round() as u8),
-                color.gamma_multiply(strength * (1.0 - t) * 0.6),
-            )
-        })
-        .collect()
-}
-
-/// The two gradient colours of a destructive action.
-pub fn danger_gradient(theme: &ThemeMode) -> (Color32, Color32) {
-    (theme.danger(), theme.pink())
-}
-
-/// Compact card surface for rows nested inside a card.
-pub fn row_frame(theme: &ThemeMode, inner_margin: i8) -> egui::Frame {
-    egui::Frame::NONE
-        .fill(theme.card_bg())
-        .corner_radius(theme.corner_radius_sm())
-        .inner_margin(inner_margin)
-}
-
-/// Label on the trailing edge of a right-to-left row. A plain [`egui::Label`] inherits
-/// `Align::RIGHT` from that layout and paints its glyphs one text-width past its allocated
-/// rectangle, which clips against the window edge.
-pub fn trailing_label(ui: &mut egui::Ui, text: RichText) -> egui::Response {
-    ui.add(egui::Label::new(text).halign(egui::Align::LEFT))
-}
-
-/// Primary/destructive action button with readable text in every appearance.
-pub fn action_button<'a>(
-    theme: &ThemeMode,
-    label: &'a str,
-    enabled: bool,
-    fill: Color32,
-) -> egui::Button<'a> {
-    let text_color = if enabled {
-        Color32::WHITE
-    } else {
-        theme.text_secondary()
-    };
-    egui::Button::new(RichText::new(label).color(text_color).strong())
-        .fill(if enabled { fill } else { theme.sidebar_bg() })
-        .stroke(if enabled {
-            egui::Stroke::NONE
-        } else {
-            theme.hairline()
-        })
-}
-
+/// Page header: 27 pt heading, secondary description and one trailing action button.
 pub fn page_header(
     ui: &mut egui::Ui,
     theme: &ThemeMode,
@@ -129,28 +80,19 @@ pub fn page_header(
 ) -> bool {
     let mut clicked = false;
     ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            clicked = gradient_button(
-                ui,
-                theme,
-                action_label,
-                action_enabled,
-                (theme.accent(), theme.indigo()),
-            )
-            .clicked();
-            ui.add_space(12.0);
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+            clicked = primary_button(ui, theme, action_label, action_enabled).clicked();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(title)
-                            .size(19.0)
-                            .strong()
+                            .size(text::PAGE_TITLE)
                             .color(theme.text_primary()),
                     );
                     ui.add(
                         egui::Label::new(
                             RichText::new(subtitle)
-                                .size(11.5)
+                                .size(text::DESCRIPTION)
                                 .color(theme.text_secondary()),
                         )
                         .truncate(),
@@ -162,158 +104,243 @@ pub fn page_header(
     clicked
 }
 
-/// Page header featuring a CleanMyMac-style colored module icon badge derived from [`NavTab`].
+/// Every page shares one header shape. The module argument is kept so a view cannot drift into
+/// its own decorative header; Pure gives all modules the same typographic treatment.
 pub fn page_header_with_icon(
     ui: &mut egui::Ui,
     theme: &ThemeMode,
-    tab: crate::views::sidebar::NavTab,
+    _tab: crate::views::sidebar::NavTab,
     title: &str,
     subtitle: &str,
     action_label: &str,
     action_enabled: bool,
 ) -> bool {
-    let gradient = crate::effects::module_gradient(tab, theme);
-    let mut clicked = false;
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            clicked = gradient_button(ui, theme, action_label, action_enabled, gradient).clicked();
-            ui.add_space(12.0);
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                // Module badge: a glowing gradient tile with a white glyph.
-                let (badge, _) =
-                    ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
-                crate::effects::rect_glow(ui.painter(), badge, 12.0, gradient.0, 0.45);
-                crate::effects::gradient_rounded_rect(
-                    ui.painter(),
-                    badge,
-                    12.0,
-                    gradient.0,
-                    gradient.1,
-                );
-                crate::icons::paint_icon(
-                    ui.painter(),
-                    badge.shrink(10.0),
-                    tab.icon(),
-                    Color32::WHITE,
-                );
-                ui.add_space(12.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(title)
-                            .size(21.0)
-                            .strong()
-                            .color(theme.text_primary()),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(subtitle)
-                                .size(11.5)
-                                .color(theme.text_secondary()),
-                        )
-                        .truncate(),
-                    );
-                });
-            });
-        });
-    });
-    clicked
+    page_header(ui, theme, title, subtitle, action_label, action_enabled)
 }
 
-/// Compact pill badge with rounded corners and balanced padding.
+/// Filled primary action: accent fill, high-contrast label, 4 pt radius.
+pub fn primary_button(
+    ui: &mut egui::Ui,
+    theme: &ThemeMode,
+    label: &str,
+    enabled: bool,
+) -> Response {
+    let button = egui::Button::new(RichText::new(label).size(text::NAV).strong().color(
+        if enabled {
+            theme.primary_text()
+        } else {
+            theme.text_secondary()
+        },
+    ))
+    .fill(if enabled {
+        theme.primary_fill()
+    } else {
+        theme.subtle_surface()
+    })
+    .stroke(Stroke::NONE)
+    .corner_radius(theme.corner_radius_sm())
+    .min_size(egui::vec2(0.0, 28.0));
+    ui.add_enabled(enabled, button)
+}
+
+/// Destructive action. Semantic fill only because the action itself is irreversible.
+pub fn danger_button(ui: &mut egui::Ui, theme: &ThemeMode, label: &str, enabled: bool) -> Response {
+    let button = egui::Button::new(RichText::new(label).size(text::NAV).strong().color(
+        if enabled {
+            Color32::WHITE
+        } else {
+            theme.text_secondary()
+        },
+    ))
+    .fill(if enabled {
+        theme.danger()
+    } else {
+        theme.subtle_surface()
+    })
+    .stroke(Stroke::NONE)
+    .corner_radius(theme.corner_radius_sm())
+    .min_size(egui::vec2(0.0, 28.0));
+    ui.add_enabled(enabled, button)
+}
+
+/// Outline button: border only, no fill.
+pub fn quiet_button(ui: &mut egui::Ui, theme: &ThemeMode, label: &str, enabled: bool) -> Response {
+    let button = egui::Button::new(RichText::new(label).size(text::NAV).color(if enabled {
+        theme.text_primary()
+    } else {
+        theme.text_secondary()
+    }))
+    .fill(theme.bg())
+    .stroke(theme.hairline())
+    .corner_radius(theme.corner_radius_sm())
+    .min_size(egui::vec2(0.0, 28.0));
+    ui.add_enabled(enabled, button)
+}
+
+/// Button builder kept for the review modal, which needs an explicit fill.
+pub fn action_button<'a>(
+    theme: &ThemeMode,
+    label: &'a str,
+    enabled: bool,
+    fill: Color32,
+) -> egui::Button<'a> {
+    let text_color = if enabled {
+        theme.primary_text()
+    } else {
+        theme.text_secondary()
+    };
+    egui::Button::new(
+        RichText::new(label)
+            .size(text::NAV)
+            .strong()
+            .color(text_color),
+    )
+    .fill(if enabled {
+        fill
+    } else {
+        theme.subtle_surface()
+    })
+    .stroke(Stroke::NONE)
+    .corner_radius(theme.corner_radius_sm())
+    .min_size(egui::vec2(0.0, 28.0))
+}
+
+/// Small neutral pill for risk, scope and size metadata.
 pub fn badge_pill(ui: &mut egui::Ui, fill: Color32, text_color: Color32, label: &str) {
-    let text = RichText::new(label).size(10.5).strong().color(text_color);
+    let text = RichText::new(label).size(text::META).color(text_color);
     let galley = egui::WidgetText::from(text).into_galley(
         ui,
         Some(egui::TextWrapMode::Extend),
         f32::INFINITY,
         egui::TextStyle::Small,
     );
-    let pad = egui::vec2(8.0, 3.0);
-    let (rect, _) = ui.allocate_exact_size(galley.size() + pad * 2.0, egui::Sense::hover());
-    ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(10), fill);
+    let pad = egui::vec2(7.0, 2.0);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(3), fill);
     ui.painter().galley(rect.min + pad, galley, text_color);
 }
 
-/// Horizontal row of CCleaner/CleanMyMac trust assurance pills showing active safety guarantees.
+/// Item count label with the language's singular form for exactly one item.
+pub fn item_label(count: usize, language: Language) -> &'static str {
+    if count == 1 {
+        translate("item", language)
+    } else {
+        translate("items", language)
+    }
+}
+
+/// Label on the trailing edge of a right-to-left row. A plain [`egui::Label`] inherits
+/// `Align::RIGHT` from that layout and paints its glyphs one text-width past its allocated
+/// rectangle, which clips against the window edge.
+pub fn trailing_label(ui: &mut egui::Ui, text: RichText) -> Response {
+    ui.add(egui::Label::new(text).halign(egui::Align::LEFT))
+}
+
+/// Compact metric used by the doctor and history summaries. No card, no icon badge.
+pub fn metric_card(
+    ui: &mut egui::Ui,
+    theme: &ThemeMode,
+    _icon_kind: Icon,
+    _tint: Color32,
+    title: &str,
+    value: &str,
+    subtitle: &str,
+) {
+    ui.vertical(|ui| {
+        ui.label(
+            RichText::new(title)
+                .size(text::META)
+                .color(theme.text_secondary()),
+        );
+        ui.add(
+            egui::Label::new(RichText::new(value).size(18.0).color(theme.text_primary()))
+                .truncate(),
+        );
+        if !subtitle.is_empty() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(subtitle)
+                        .size(text::META)
+                        .color(theme.text_secondary()),
+                )
+                .truncate(),
+            );
+        }
+    });
+}
+
+/// A checkbox drawn in the Pure palette: 15 px box, accent fill when checked, separator when not.
+pub fn checkbox(ui: &mut egui::Ui, theme: &ThemeMode, checked: &mut bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), Sense::click());
+    let hovered = response.hovered();
+    if response.clicked() {
+        *checked = !*checked;
+    }
+    let radius = CornerRadius::same(3);
+    if *checked {
+        ui.painter().rect_filled(rect, radius, theme.accent());
+        let check = vec![
+            egui::pos2(rect.left() + 3.6, rect.center().y),
+            egui::pos2(rect.center().x - 0.4, rect.bottom() - 4.2),
+            egui::pos2(rect.right() - 3.4, rect.top() + 4.4),
+        ];
+        ui.painter()
+            .add(egui::Shape::line(check, Stroke::new(1.7_f32, theme.bg())));
+    } else {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(
+                1.0_f32,
+                if hovered {
+                    theme.text_secondary()
+                } else {
+                    theme.text_secondary().gamma_multiply(0.6)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *checked, ""));
+    response
+}
+
+/// A single-line safety note: shield glyph plus secondary text, no pill background.
+pub fn safety_note(ui: &mut egui::Ui, theme: &ThemeMode, text: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        icon(ui, Icon::Shield, theme.text_secondary(), 13.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(text)
+                    .size(text::META)
+                    .color(theme.text_secondary()),
+            )
+            .wrap(),
+        );
+    });
+}
+
+/// Multi-guarantee strip collapsed into one monochrome line. Keeping the component name means
+/// every view keeps declaring the guarantees it relies on.
 pub fn safety_assurance_strip(
     ui: &mut egui::Ui,
     theme: &ThemeMode,
     items: &[(Icon, Color32, &str)],
 ) {
-    egui::Frame::NONE
-        .fill(theme.elevated_bg())
-        .corner_radius(theme.corner_radius_sm())
-        .inner_margin(egui::Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (index, (icon_kind, tint, text)) in items.iter().enumerate() {
-                    if index > 0 {
-                        ui.add_space(8.0);
-                    }
-                    icon(ui, *icon_kind, *tint, 13.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(*text)
-                                .size(11.0)
-                                .color(theme.text_secondary()),
-                        )
-                        .truncate(),
-                    );
-                }
-            });
-        });
+    let joined = items
+        .iter()
+        .map(|(_, _, text)| *text)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    safety_note(ui, theme, &joined);
 }
 
-/// Compact summary metric card for view headers (e.g. Recoverable Size, Items Selected, Savings).
-pub fn metric_card(
-    ui: &mut egui::Ui,
-    theme: &ThemeMode,
-    icon_kind: Icon,
-    tint: Color32,
-    title: &str,
-    value: &str,
-    subtitle: &str,
-) {
-    card_frame(theme, 10).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            icon_badge(ui, icon_kind, tint.gamma_multiply(0.18), tint, 30.0);
-            ui.add_space(6.0);
-            ui.vertical(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(title)
-                            .size(10.5)
-                            .color(theme.text_secondary()),
-                    )
-                    .truncate(),
-                );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(value)
-                            .size(15.0)
-                            .strong()
-                            .color(theme.text_primary()),
-                    )
-                    .truncate(),
-                );
-                if !subtitle.is_empty() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(subtitle)
-                                .size(10.0)
-                                .color(theme.text_secondary()),
-                        )
-                        .truncate(),
-                    );
-                }
-            });
-        });
-    });
-}
-
-/// Multi-segment capacity bar (enforces minimum height >= 6.0 so scan progress detection never
-/// mistakes static storage bars for an active indeterminate progress bar).
+/// Monochrome capacity bar. Segments are told apart by shade, not hue.
 pub fn segmented_bar(
     ui: &mut egui::Ui,
     theme: &ThemeMode,
@@ -322,14 +349,12 @@ pub fn segmented_bar(
 ) {
     let bar_height = height.max(6.0);
     let width = ui.available_width().max(24.0);
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, bar_height), egui::Sense::hover());
-    let radius = (bar_height * 0.5).round().clamp(3.0, 8.0) as u8;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, bar_height), Sense::hover());
+    let radius = CornerRadius::same(3);
     ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(radius), theme.elevated_bg());
-
+        .rect_filled(rect, radius, theme.separator_color());
     let mut x = rect.left();
-    for (fraction, color, _) in segments {
+    for (index, (fraction, _color, _)) in segments.iter().enumerate() {
         let clamped = fraction.clamp(0.0, 1.0);
         if clamped <= 0.0 {
             continue;
@@ -338,133 +363,29 @@ pub fn segmented_bar(
         if seg_width <= 0.0 {
             break;
         }
+        // One hue, separated by shade: the palette never needs a second accent for a chart.
+        let shade = theme
+            .accent()
+            .gamma_multiply((1.0 - index as f32 * 0.14).max(0.35));
         let seg_rect =
-            egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(seg_width, bar_height));
-        ui.painter()
-            .rect_filled(seg_rect, egui::CornerRadius::same(radius), *color);
-        x += seg_width + 1.5;
+            Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(seg_width, bar_height));
+        ui.painter().rect_filled(seg_rect, radius, shade);
+        x += seg_width + 2.0;
         if x >= rect.right() {
             break;
         }
     }
-
-    let tooltip_lines: Vec<String> = segments
+    let tooltip: Vec<String> = segments
         .iter()
         .filter(|(frac, _, label)| *frac > 0.0 && !label.is_empty())
         .map(|(_, _, label)| (*label).to_string())
         .collect();
-    if !tooltip_lines.is_empty() {
-        response.on_hover_text(tooltip_lines.join("\n"));
+    if !tooltip.is_empty() {
+        response.on_hover_text(tooltip.join("\n"));
     }
 }
 
-/// Properties for rendering [`circular_scan_gauge`].
-pub struct ScanGaugeProps<'a> {
-    pub accent: Color32,
-    pub fraction: Option<f32>,
-    pub center_top: &'a str,
-    pub center_bottom: &'a str,
-    pub scanning: bool,
-    pub radius: f32,
-}
-
-/// CleanMyMac-style circular scan hero ring displaying scan animation or reclaimable total.
-pub fn circular_scan_gauge(ui: &mut egui::Ui, theme: &ThemeMode, props: ScanGaugeProps<'_>) {
-    let ScanGaugeProps {
-        accent,
-        fraction,
-        center_top,
-        center_bottom,
-        scanning,
-        radius,
-    } = props;
-    let side = radius * 2.0 + 16.0;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
-    let painter = ui.painter();
-    let center = rect.center();
-
-    // Halo behind the ring, then a translucent track.
-    let accent_end = crate::effects::lerp_color(accent, theme.purple(), 0.75);
-    crate::effects::radial_glow(painter, center, radius * 1.35, accent, 0.35);
-    painter.circle_filled(center, radius - 4.0, theme.card_bg());
-    painter.circle_stroke(
-        center,
-        radius,
-        egui::Stroke::new(8.0_f32, theme.elevated_bg()),
-    );
-
-    let time = ui.input(|input| input.time);
-    let (start_angle, sweep_angle) = if scanning {
-        let spin = (time * 2.2) as f32;
-        (spin, std::f32::consts::TAU * 0.34)
-    } else if let Some(frac) = fraction {
-        (
-            -std::f32::consts::FRAC_PI_2,
-            std::f32::consts::TAU * frac.clamp(0.03, 1.0),
-        )
-    } else {
-        (-std::f32::consts::FRAC_PI_2, std::f32::consts::TAU)
-    };
-
-    if scanning || fraction.is_some() {
-        crate::effects::gradient_arc(
-            painter,
-            crate::effects::ArcGeometry {
-                center,
-                radius,
-                from_angle: start_angle,
-                sweep: sweep_angle,
-                width: 8.0,
-            },
-            accent,
-            accent_end,
-        );
-    } else {
-        painter.circle_stroke(
-            center,
-            radius,
-            egui::Stroke::new(8.0_f32, theme.text_secondary().gamma_multiply(0.35)),
-        );
-    }
-
-    // Center typography
-    let top_galley = egui::WidgetText::from(
-        RichText::new(center_top)
-            .size(19.0)
-            .strong()
-            .color(theme.text_primary()),
-    )
-    .into_galley(
-        ui,
-        Some(egui::TextWrapMode::Truncate),
-        radius * 1.65,
-        egui::TextStyle::Body,
-    );
-    let bottom_galley = egui::WidgetText::from(
-        RichText::new(center_bottom)
-            .size(9.5)
-            .color(theme.text_secondary()),
-    )
-    .into_galley(
-        ui,
-        Some(egui::TextWrapMode::Wrap),
-        radius * 1.72,
-        egui::TextStyle::Small,
-    );
-
-    let total_text_h = top_galley.size().y + 2.0 + bottom_galley.size().y;
-    let top_pos = egui::pos2(
-        center.x - top_galley.size().x * 0.5,
-        center.y - total_text_h * 0.5,
-    );
-    let bottom_pos = egui::pos2(
-        center.x - bottom_galley.size().x * 0.5,
-        top_pos.y + top_galley.size().y + 2.0,
-    );
-    painter.galley(top_pos, top_galley, theme.text_primary());
-    painter.galley(bottom_pos, bottom_galley, theme.text_secondary());
-}
-
+/// Status banner for results and errors: neutral surface, semantic text is the only colour.
 pub fn status_banner(
     ui: &mut egui::Ui,
     theme: &ThemeMode,
@@ -479,16 +400,25 @@ pub fn status_banner(
         theme.success()
     };
     egui::Frame::NONE
-        .fill(color.gamma_multiply(if is_error { 0.17 } else { 0.15 }))
+        .fill(theme.subtle_surface())
         .corner_radius(theme.corner_radius_sm())
-        .inner_margin(egui::Margin::symmetric(10, 7))
+        .inner_margin(egui::Margin::symmetric(space::MD as i8, space::SM as i8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(dismiss_label).clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(dismiss_label)
+                                    .size(text::META)
+                                    .color(theme.text_secondary()),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
                         dismissed = true;
                     }
-                    ui.add_space(8.0);
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         icon(
                             ui,
@@ -498,11 +428,15 @@ pub fn status_banner(
                                 Icon::CheckCircle
                             },
                             color,
-                            14.0,
+                            13.0,
                         );
-                        ui.add_space(4.0);
                         ui.add(
-                            egui::Label::new(RichText::new(message).color(color).size(11.5)).wrap(),
+                            egui::Label::new(
+                                RichText::new(message)
+                                    .size(text::DESCRIPTION)
+                                    .color(theme.text_primary()),
+                            )
+                            .wrap(),
                         );
                     });
                 });
@@ -511,27 +445,12 @@ pub fn status_banner(
     dismissed
 }
 
-pub fn empty_state(ui: &mut egui::Ui, theme: &ThemeMode, message: &str, loading: bool) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(52.0);
-        if loading {
-            ui.spinner();
-            ui.add_space(10.0);
-        }
-        ui.label(
-            RichText::new(message)
-                .size(13.0)
-                .color(theme.text_secondary()),
-        );
-    });
-}
-
-/// Guided empty state with a tinted circular/rounded module icon badge, title, and description.
+/// Empty state without decoration: one line of primary text and one of explanation.
 pub fn rich_empty_state(
     ui: &mut egui::Ui,
     theme: &ThemeMode,
-    icon_kind: Icon,
-    tint: Color32,
+    _icon_kind: Icon,
+    _tint: Color32,
     title: &str,
     body: &str,
     loading: bool,
@@ -539,33 +458,36 @@ pub fn rich_empty_state(
     let max_width = ui.available_width().max(120.0);
     ui.vertical_centered(|ui| {
         ui.set_max_width(max_width);
-        ui.add_space(36.0);
+        ui.add_space(space::PAGE);
         if loading {
             ui.spinner();
-        } else {
-            icon_badge(ui, icon_kind, tint.gamma_multiply(0.16), tint, 48.0);
+            ui.add_space(space::MD);
         }
-        ui.add_space(12.0);
         ui.add(
             egui::Label::new(
                 RichText::new(title)
-                    .size(15.0)
+                    .size(text::BODY)
                     .strong()
                     .color(theme.text_primary()),
             )
             .wrap(),
         );
         if !body.is_empty() {
-            ui.add_space(4.0);
+            ui.add_space(space::XS);
             ui.add(
-                egui::Label::new(RichText::new(body).size(12.0).color(theme.text_secondary()))
-                    .wrap(),
+                egui::Label::new(
+                    RichText::new(body)
+                        .size(text::DESCRIPTION)
+                        .color(theme.text_secondary()),
+                )
+                .wrap(),
             );
         }
-        ui.add_space(20.0);
+        ui.add_space(space::XL);
     });
 }
 
+/// Bottom action bar: selection summary on the left, primary action on the right, one top rule.
 pub fn summary_bar(
     ui: &mut egui::Ui,
     theme: &ThemeMode,
@@ -575,48 +497,49 @@ pub fn summary_bar(
     action_enabled: bool,
 ) -> bool {
     let mut clicked = false;
-    card_frame(theme, 12)
-        .corner_radius(theme.corner_radius_lg())
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    clicked = gradient_button(
-                        ui,
-                        theme,
-                        action_label,
-                        action_enabled,
-                        danger_gradient(theme),
-                    )
-                    .clicked();
-                    ui.add_space(10.0);
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(title)
-                                    .size(15.0)
-                                    .color(theme.accent())
-                                    .strong(),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(detail)
-                                        .size(11.0)
-                                        .color(theme.text_secondary()),
-                                )
-                                .truncate(),
-                            );
-                        });
-                    });
+    separator(ui, theme);
+    ui.add_space(space::MD);
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            clicked = primary_button(ui, theme, action_label, action_enabled).clicked();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title)
+                                .size(text::BODY)
+                                .strong()
+                                .color(theme.text_primary()),
+                        )
+                        .truncate(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(detail)
+                                .size(text::META)
+                                .color(theme.text_secondary()),
+                        )
+                        .truncate(),
+                    );
                 });
             });
         });
+    });
     clicked
 }
 
-/// Compact inline activity strip for a running scan: the localized stage, the path currently
-/// being read with a hover tooltip, the processed count when the scanner reports one, and an
-/// indeterminate bar. There is no percentage because no scanner knows a total up front, and the
-/// strip paints nothing at all when `active` is `None`.
+/// Splits the remaining vertical space into a scrolling content area and a fixed footer.
+pub fn split_footer(ui: &egui::Ui, footer_height: f32) -> (Rect, Rect) {
+    let available = ui.available_rect_before_wrap();
+    let footer_top = (available.bottom() - footer_height).max(available.top());
+    (
+        Rect::from_min_max(available.min, egui::pos2(available.right(), footer_top)),
+        Rect::from_min_max(egui::pos2(available.left(), footer_top), available.max),
+    )
+}
+
+/// Compact inline activity strip for a running scan: localized stage, the path being read with a
+/// hover tooltip, the processed count when the scanner reports one, and a thin indeterminate bar.
 pub fn scan_progress_indicator(
     ui: &mut egui::Ui,
     theme: &ThemeMode,
@@ -627,43 +550,40 @@ pub fn scan_progress_indicator(
         return;
     };
     let progress = &active.progress;
-    ui.add_space(8.0);
-    card_frame(theme, 9).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let unit = active.processed_unit();
-                if let (Some(processed), false) = (progress.processed, unit.is_empty()) {
-                    trailing_label(
-                        ui,
-                        RichText::new(format!("{processed} {}", translate(unit, language)))
-                            .size(10.5)
-                            .color(theme.text_secondary()),
-                    );
-                    ui.add_space(8.0);
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(translate(&progress.stage, language))
-                                .size(12.0)
-                                .strong()
-                                .color(theme.text_primary()),
-                        )
-                        .truncate(),
-                    );
-                });
+    ui.add_space(space::SM);
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let unit = active.processed_unit();
+            if let (Some(processed), false) = (progress.processed, unit.is_empty()) {
+                trailing_label(
+                    ui,
+                    RichText::new(format!("{processed} {}", translate(unit, language)))
+                        .size(text::META)
+                        .color(theme.text_secondary()),
+                );
+                ui.add_space(space::SM);
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(translate(&progress.stage, language))
+                            .size(text::DESCRIPTION)
+                            .color(theme.text_primary()),
+                    )
+                    .truncate(),
+                );
             });
         });
-        if let Some(path) = &progress.path {
-            let shown = translate(path, language);
-            let font_id = egui::FontId::proportional(10.0);
-            let color = theme.text_secondary();
-            let fitted = fit_tail(ui, shown, &font_id, color, ui.available_width());
-            ui.add(egui::Label::new(RichText::new(fitted).font(font_id).color(color)).truncate())
-                .on_hover_text(shown);
-        }
-        indeterminate_bar(ui, theme, ui.input(|input| input.time));
     });
+    if let Some(path) = &progress.path {
+        let shown = translate(path, language);
+        let font_id = egui::FontId::proportional(text::META);
+        let color = theme.text_secondary();
+        let fitted = fit_tail(ui, shown, &font_id, color, ui.available_width());
+        ui.add(egui::Label::new(RichText::new(fitted).font(font_id).color(color)).truncate())
+            .on_hover_text(shown);
+    }
+    indeterminate_bar(ui, theme, ui.input(|input| input.time));
 }
 
 /// Shortens `text` from the front until it fits `width`, keeping the identifying tail and marking
@@ -709,13 +629,14 @@ fn fit_tail(
     candidate(fitting)
 }
 
-/// A track with one accent segment ping-ponging across it.
+/// A thin track with one accent segment travelling across it. This is the only continuous
+/// animation in a scanning view and it conveys real activity, never a fabricated percentage.
 fn indeterminate_bar(ui: &mut egui::Ui, theme: &ThemeMode, time: f64) {
     let width = ui.available_width().max(1.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 3.0), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 2.0), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, egui::CornerRadius::same(2), theme.bg());
-    let segment = (rect.width() * 0.28).clamp(24.0, rect.width());
+    painter.rect_filled(rect, CornerRadius::same(1), theme.separator_color());
+    let segment = (rect.width() * 0.24).clamp(20.0, rect.width());
     let travel = (rect.width() - segment).max(0.0);
     let cycle = (time * 0.8).rem_euclid(1.0);
     let position = if cycle < 0.5 {
@@ -725,29 +646,28 @@ fn indeterminate_bar(ui: &mut egui::Ui, theme: &ThemeMode, time: f64) {
     } as f32;
     let origin = egui::pos2(rect.left() + travel * position, rect.top());
     painter.rect_filled(
-        egui::Rect::from_min_size(origin, egui::vec2(segment, rect.height())),
-        egui::CornerRadius::same(2),
+        Rect::from_min_size(origin, egui::vec2(segment, rect.height())),
+        CornerRadius::same(1),
         theme.accent(),
     );
 }
 
+/// Segmented control used for profiles, filters and category chips.
 pub fn selection_button(ui: &mut egui::Ui, theme: &ThemeMode, label: &str, selected: bool) -> bool {
-    ui.add(
-        egui::Button::new(RichText::new(label).strong().color(if selected {
-            Color32::WHITE
-        } else {
+    let button = egui::Button::new(RichText::new(label).size(text::DESCRIPTION).strong().color(
+        if selected {
             theme.text_primary()
-        }))
-        .fill(if selected {
-            theme.accent()
         } else {
-            theme.card_bg()
-        })
-        .stroke(if selected {
-            egui::Stroke::NONE
-        } else {
-            theme.hairline()
-        }),
-    )
-    .clicked()
+            theme.text_secondary()
+        },
+    ))
+    .fill(if selected {
+        theme.selected_surface()
+    } else {
+        Color32::TRANSPARENT
+    })
+    .stroke(Stroke::NONE)
+    .corner_radius(theme.corner_radius_sm())
+    .min_size(egui::vec2(0.0, 24.0));
+    ui.add(button).clicked()
 }

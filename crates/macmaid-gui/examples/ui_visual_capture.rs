@@ -25,23 +25,44 @@ mod redesigned_fixtures;
 mod ui_fixture;
 
 use eframe::egui;
-use macmaid_core::apps::InstalledApplication;
+use macmaid_core::analyzer::{DirectoryEntry, MeasurementState};
+use macmaid_core::apps::{AppOwnership, InstalledApplication};
+use macmaid_core::doctor::DiagnosticCheck;
 use macmaid_core::i18n::Language;
+use macmaid_core::memory::ProcessInfo;
+use macmaid_core::operations::OperationService;
+use macmaid_core::recovery::RestorableItem;
+use macmaid_core::reporting::OperationRecord;
+use macmaid_core::smart_downloads::{DownloadItem, SmartDownloadsReport};
+use macmaid_core::snapshots::SnapshotInfo;
+use macmaid_core::system::DiskStats;
 use macmaid_gui::app_icons::read_bundle_icon;
 use macmaid_gui::branding::BrandedLogo;
+use macmaid_gui::modals::review_modal::{render_review_modal, ReviewModalState};
 use macmaid_gui::scan_progress::{ScanProgress, ScanProgressRegistry, ScanScope};
 use macmaid_gui::theme::ThemeMode;
+use macmaid_gui::treemap_cache::TreemapListing as CaptureTreemapListing;
 use macmaid_gui::views::app_uninstaller::{render_app_uninstaller_view, AppUninstallerViewState};
 use macmaid_gui::views::browser::render_browser_privacy_view;
 use macmaid_gui::views::developer::render_developer_storage_view;
+use macmaid_gui::views::doctor::render_doctor_view;
+use macmaid_gui::views::downloads::{
+    render_smart_downloads_view, DownloadTab, SmartDownloadsViewState,
+};
 use macmaid_gui::views::duplicates::render_duplicates_view;
+use macmaid_gui::views::history::render_history_view;
 use macmaid_gui::views::large_files::render_large_files_view;
+use macmaid_gui::views::memory::render_memory_view;
 use macmaid_gui::views::project_purge::render_project_purge_view;
+use macmaid_gui::views::settings::render_settings_view;
 use macmaid_gui::views::sidebar::{
     render_sidebar_with_status, NavTab, SidebarDiskSummary, SIDEBAR_WIDTH,
 };
 use macmaid_gui::views::smart_clean::render_smart_clean_view;
+use macmaid_gui::views::treemap::{render_treemap_view, TreemapViewState};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
 
 const MAX_FRAMES: u32 = 240;
 const SETTLE_FRAMES: u32 = 3;
@@ -123,6 +144,7 @@ fn probed_application(bundle_path: &str) -> Option<InstalledApplication> {
             .unwrap_or(0),
         brew_cask: None,
         is_running: false,
+        ownership: AppOwnership::Unmanaged,
     })
 }
 
@@ -135,6 +157,13 @@ enum CaptureView {
     LargeFiles,
     Duplicates,
     Browser,
+    Downloads,
+    Memory,
+    Treemap,
+    Doctor,
+    History,
+    Settings,
+    Review,
 }
 
 impl CaptureView {
@@ -147,6 +176,13 @@ impl CaptureView {
             "large-files" => Some(Self::LargeFiles),
             "duplicates" => Some(Self::Duplicates),
             "browser" => Some(Self::Browser),
+            "downloads" => Some(Self::Downloads),
+            "memory" => Some(Self::Memory),
+            "treemap" => Some(Self::Treemap),
+            "doctor" => Some(Self::Doctor),
+            "history" => Some(Self::History),
+            "settings" => Some(Self::Settings),
+            "review" => Some(Self::Review),
             _ => None,
         }
     }
@@ -160,6 +196,13 @@ impl CaptureView {
             Self::LargeFiles => "large-files",
             Self::Duplicates => "duplicates",
             Self::Browser => "browser",
+            Self::Downloads => "downloads",
+            Self::Memory => "memory",
+            Self::Treemap => "treemap",
+            Self::Doctor => "doctor",
+            Self::History => "history",
+            Self::Settings => "settings",
+            Self::Review => "review",
         }
     }
 }
@@ -327,6 +370,304 @@ impl CaptureApp {
                     }),
                 )
             }
+            CaptureView::Downloads => {
+                let item = |name: &str, size: u64, category: &str, age: u64| DownloadItem {
+                    name: name.to_string(),
+                    path: format!("/Users/tester/Downloads/{name}"),
+                    size,
+                    category: category.to_string(),
+                    age_days: age,
+                };
+                let report = SmartDownloadsReport {
+                    total_bytes: 4_950_000_000,
+                    installers: vec![
+                        item("Xcode_16.1.dmg", 3_400_000_000, "installer", 42),
+                        item("Docker.dmg", 820_000_000, "installer", 68),
+                        item("Firefox 133.pkg", 130_000_000, "installer", 12),
+                    ],
+                    archives: vec![
+                        item("design-assets.zip", 480_000_000, "archive", 31),
+                        item("dataset.tar.gz", 120_000_000, "archive", 90),
+                    ],
+                    incomplete: vec![item("ubuntu.iso.part", 620_000_000, "incomplete", 6)],
+                    duplicates: vec![item("Firefox 133 (1).pkg", 130_000_000, "duplicate", 12)],
+                };
+                let mut state = SmartDownloadsViewState {
+                    current_subtab: DownloadTab::Installers,
+                    report: Some(report),
+                    selected_paths: Default::default(),
+                    is_scanning: false,
+                    min_age_days: 30,
+                };
+                state
+                    .selected_paths
+                    .insert("/Users/tester/Downloads/Xcode_16.1.dmg".to_string());
+                (
+                    NavTab::SmartDownloads,
+                    Box::new(move |ui: &mut egui::Ui| {
+                        let _ = render_smart_downloads_view(ui, &theme, &mut state, None, language);
+                    }),
+                )
+            }
+            CaptureView::Memory => {
+                let process =
+                    |pid: u32, name: &str, rss: u64, cpu: f32, category: &str, protected: bool| {
+                        ProcessInfo {
+                            pid,
+                            ppid: 1,
+                            name: name.to_string(),
+                            executable: format!("/Applications/{name}.app/Contents/MacOS/{name}"),
+                            application: Some(name.to_string()),
+                            rss_bytes: rss,
+                            cpu_percent: cpu,
+                            category: category.to_string(),
+                            is_protected: protected,
+                            growth_bytes_per_sec: 0.0,
+                            start_time: 1_700_000_000,
+                            uid: Some(501),
+                        }
+                    };
+                let mut state = macmaid_gui::views::memory::MemoryViewState {
+                    processes: vec![
+                        process(812, "Safari", 1_920_000_000, 12.4, "Browser", false),
+                        process(2044, "Xcode", 2_640_000_000, 4.1, "Developer", false),
+                        process(
+                            978,
+                            "Docker Desktop",
+                            1_180_000_000,
+                            2.7,
+                            "Developer",
+                            false,
+                        ),
+                        process(3110, "Terminal", 96_000_000, 0.3, "Utility", false),
+                        process(148, "WindowServer", 412_000_000, 8.9, "System", true),
+                        process(0, "kernel_task", 780_000_000, 3.2, "System", true),
+                    ],
+                    search_query: String::new(),
+                    group_by_app: true,
+                    is_refreshing: false,
+                    has_loaded: true,
+                };
+                (
+                    NavTab::MemoryManagement,
+                    Box::new(move |ui: &mut egui::Ui| {
+                        let _ = render_memory_view(ui, &theme, &mut state, language);
+                    }),
+                )
+            }
+            CaptureView::Treemap => {
+                let entry = |name: &str, bytes: u64, is_dir: bool, state: MeasurementState| {
+                    DirectoryEntry {
+                        name: name.to_string(),
+                        path: PathBuf::from(format!("/Users/tester/{name}")),
+                        bytes,
+                        is_dir,
+                        state,
+                    }
+                };
+                let listing = CaptureTreemapListing {
+                    entries: Arc::new(vec![
+                        entry("Movies", 42_000_000_000, true, MeasurementState::Complete),
+                        entry("Library", 28_500_000_000, true, MeasurementState::Complete),
+                        entry("Xcode", 18_200_000_000, true, MeasurementState::Complete),
+                        entry("Documents", 9_400_000_000, true, MeasurementState::Complete),
+                        entry("Downloads", 4_700_000_000, true, MeasurementState::Complete),
+                        entry(
+                            "Photos Library.photoslibrary",
+                            3_900_000_000,
+                            true,
+                            MeasurementState::Partial,
+                        ),
+                        entry(
+                            "design-system.sketch",
+                            820_000_000,
+                            false,
+                            MeasurementState::Complete,
+                        ),
+                        entry(
+                            "archive-2024.zip",
+                            610_000_000,
+                            false,
+                            MeasurementState::Complete,
+                        ),
+                    ]),
+                    issues: Arc::new(vec!["Library/Containers: permission denied".to_string()]),
+                    complete: true,
+                    walk_failed: false,
+                    path_index: Default::default(),
+                };
+                let mut state = TreemapViewState {
+                    current_path: PathBuf::from("/Users/tester"),
+                    breadcrumbs: vec![PathBuf::from("/Users/tester")],
+                    items: listing,
+                    is_scanning: false,
+                    hovered_item: None,
+                    pinned_item: None,
+                    has_scanned: true,
+                    pending_refresh: false,
+                };
+                (
+                    NavTab::StorageTreemap,
+                    Box::new(move |ui: &mut egui::Ui| {
+                        let _ = render_treemap_view(ui, &theme, &mut state, None, language);
+                    }),
+                )
+            }
+            CaptureView::Doctor => {
+                let mut state = macmaid_gui::views::doctor::DoctorViewState {
+                    diagnostics: vec![
+                        DiagnosticCheck {
+                            id: "macos_version".into(),
+                            title: "macOS Version".into(),
+                            status: "ok".into(),
+                            value: "15.2 (24C101)".into(),
+                            detail: "Supported release.".into(),
+                        },
+                        DiagnosticCheck {
+                            id: "disk_space".into(),
+                            title: "Available Disk Space".into(),
+                            status: "warning".into(),
+                            value: "63% used".into(),
+                            detail: "Free space is above the warning threshold.".into(),
+                        },
+                        DiagnosticCheck {
+                            id: "architecture".into(),
+                            title: "System Architecture".into(),
+                            status: "ok".into(),
+                            value: "Normal".into(),
+                            detail: "No sustained swap growth.".into(),
+                        },
+                        DiagnosticCheck {
+                            id: "full_disk_access".into(),
+                            title: "Full Disk Access".into(),
+                            status: "warning".into(),
+                            value: "Not granted".into(),
+                            detail: "Protected locations are reported instead of bypassed.".into(),
+                        },
+                    ],
+                    snapshots: vec![
+                        SnapshotInfo {
+                            name: "com.apple.TimeMachine.2026-11-29-101500.local".into(),
+                            date: "2026-11-29 10:15".into(),
+                        },
+                        SnapshotInfo {
+                            name: "com.apple.TimeMachine.2026-11-30-090000.local".into(),
+                            date: "2026-11-30 09:00".into(),
+                        },
+                    ],
+                    target_gb: 10,
+                    is_running: false,
+                    disk_stats: Some(DiskStats {
+                        total_bytes: 500_000_000_000,
+                        free_bytes: 187_000_000_000,
+                        available_bytes: 185_000_000_000,
+                    }),
+                };
+                (
+                    NavTab::HealthDoctor,
+                    Box::new(move |ui: &mut egui::Ui| {
+                        let _ = render_doctor_view(ui, &theme, &mut state, language);
+                    }),
+                )
+            }
+            CaptureView::History => {
+                let record = |id: &str, ts: &str, status: &str, freed: Option<u64>, est: u64| {
+                    OperationRecord {
+                        timestamp: ts.to_string(),
+                        operation_id: id.to_string(),
+                        event_type: Some("clean".into()),
+                        category: Some("clean".into()),
+                        label: Some("Smart Clean".into()),
+                        path: None,
+                        status: status.to_string(),
+                        error: None,
+                        trash_path: None,
+                        trash_identity: None,
+                        processed_estimated_bytes: est,
+                        estimated_reclaimed_bytes: est,
+                        reclaim_status: None,
+                        details: None,
+                        freed,
+                        failed: None,
+                        skipped: None,
+                        scanned_estimated_bytes: None,
+                        trash_moved_estimated_bytes: None,
+                        observed_free_bytes_delta: None,
+                    }
+                };
+                let mut state = macmaid_gui::views::history::HistoryViewState {
+                    is_loading: false,
+                    show_only_restorable: false,
+                    operations: vec![
+                        record(
+                            "op-a41",
+                            "2026-11-30 09:42",
+                            "completed",
+                            Some(4_900_000_000),
+                            4_900_000_000,
+                        ),
+                        record(
+                            "op-a40",
+                            "2026-11-28 18:10",
+                            "completed",
+                            Some(2_100_000_000),
+                            2_100_000_000,
+                        ),
+                        record(
+                            "op-a39",
+                            "2026-11-26 11:05",
+                            "partial",
+                            Some(780_000_000),
+                            1_240_000_000,
+                        ),
+                    ],
+                    restorable: vec![RestorableItem {
+                        operation_id: "op-a40".into(),
+                        timestamp: "2026-11-28 18:10".into(),
+                        original_path: "/Users/tester/Library/Caches/com.example.app".into(),
+                        trash_path: "/Users/tester/.Trash/com.example.app".into(),
+                        label: "Application cache".into(),
+                        bytes: 2_100_000_000,
+                        exists_in_trash: true,
+                    }],
+                };
+                (
+                    NavTab::History,
+                    Box::new(move |ui: &mut egui::Ui| {
+                        let _ = render_history_view(ui, &theme, &mut state, language);
+                    }),
+                )
+            }
+            CaptureView::Review => {
+                // Stages a plan and renders the review modal; nothing is ever executed here.
+                let staged = OperationService::default()
+                    .stage_snapshots(2 * 1024 * 1024 * 1024)
+                    .expect("stage snapshot review");
+                let mut modal = ReviewModalState {
+                    staged: Some(staged),
+                    allow_extra_opt_in: false,
+                    is_executing: false,
+                    // Past the arming delay so the confirm button is shown in its real state.
+                    staged_at: Instant::now().checked_sub(std::time::Duration::from_secs(2)),
+                };
+                (
+                    NavTab::SmartClean,
+                    Box::new(move |ui: &mut egui::Ui| {
+                        let _ = render_review_modal(ui.ctx(), &theme, &mut modal, language);
+                    }),
+                )
+            }
+            CaptureView::Settings => {
+                let mut state = macmaid_gui::views::settings::SettingsViewState::default();
+                let mut theme = theme;
+                let mut language = language;
+                (
+                    NavTab::Settings,
+                    Box::new(move |ui: &mut egui::Ui| {
+                        let _ = render_settings_view(ui, &mut theme, &mut language, &mut state);
+                    }),
+                )
+            }
         };
         let output_path = output_dir.join(format!(
             "{}-{}-{}-{}x{}.png",
@@ -388,19 +729,61 @@ impl eframe::App for CaptureApp {
         self.logo.ensure_loaded(ctx);
         let mut tab = self.tab;
         let mut theme = self.theme;
-        macmaid_gui::effects::paint_backdrop(
-            &ctx.layer_painter(egui::LayerId::background()),
-            ctx.screen_rect(),
-            &theme,
-            tab,
-        );
+        // Mirror the production Pure shell so a capture shows what the app shows.
+        egui::TopBottomPanel::top("capture_topbar")
+            .exact_height(52.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(theme.bg())
+                    .inner_margin(egui::Margin::symmetric(36, 0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            eframe::egui::RichText::new(macmaid_core::i18n::translate(
+                                "Local Processing",
+                                self.language,
+                            ))
+                            .size(10.5)
+                            .color(theme.text_secondary()),
+                        );
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label(
+                                eframe::egui::RichText::new("MacMaid")
+                                    .size(10.5)
+                                    .color(theme.text_secondary()),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                eframe::egui::RichText::new("/")
+                                    .size(10.5)
+                                    .color(theme.text_secondary()),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                eframe::egui::RichText::new(self.tab.title(self.language))
+                                    .size(10.5)
+                                    .strong()
+                                    .color(theme.text_primary()),
+                            );
+                        });
+                    });
+                });
+                let line_y = ui.max_rect().bottom() - 0.5;
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    line_y,
+                    eframe::egui::Stroke::new(1.0_f32, theme.separator_color()),
+                );
+            });
         egui::SidePanel::left("capture_sidebar")
             .resizable(false)
             .exact_width(SIDEBAR_WIDTH)
             .frame(
                 egui::Frame::NONE
                     .fill(theme.sidebar_bg())
-                    .inner_margin(egui::Margin::symmetric(12, 0)),
+                    .inner_margin(egui::Margin::symmetric(14, 0)),
             )
             .show(ctx, |ui| {
                 let disk = SidebarDiskSummary {
@@ -420,8 +803,8 @@ impl eframe::App for CaptureApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
-                    .fill(egui::Color32::TRANSPARENT)
-                    .inner_margin(egui::Margin::symmetric(22, 18)),
+                    .fill(theme.bg())
+                    .inner_margin(egui::Margin::symmetric(36, 28)),
             )
             .show(ctx, |ui| (self.render)(ui));
 
@@ -464,7 +847,8 @@ fn main() -> eframe::Result<()> {
     let Some(view) = CaptureView::parse(&view_name) else {
         eprintln!(
             "unknown MACMAID_CAPTURE_VIEW '{view_name}'; expected smart-clean, apps, developer, \
-             project-purge, large-files, duplicates or browser"
+             project-purge, large-files, duplicates, browser, downloads, memory, treemap, doctor, \
+             history, settings or review"
         );
         std::process::exit(2);
     };

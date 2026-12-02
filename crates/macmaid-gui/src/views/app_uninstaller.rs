@@ -6,11 +6,10 @@ use crate::scan_progress::ActiveScan;
 use crate::theme::ThemeMode;
 use crate::views::sidebar::NavTab;
 use crate::views::widgets::{
-    badge_pill, danger_gradient, gradient_button, page_header_with_icon, scan_progress_indicator,
-    trailing_label,
+    badge_pill, danger_button, page_header_with_icon, scan_progress_indicator, trailing_label,
 };
 use eframe::egui::{self, Color32, RichText};
-use macmaid_core::apps::{AppComponent, InstalledApplication, AUTOMATED_UNINSTALL_AVAILABLE};
+use macmaid_core::apps::{AppComponent, AppOwnership, InstalledApplication};
 use macmaid_core::i18n::{translate, Language};
 use macmaid_core::system::human_bytes;
 use std::collections::HashSet;
@@ -142,7 +141,7 @@ pub fn render_app_uninstaller_view(
 ) -> AppUninstallerAction {
     let mut action = AppUninstallerAction::None;
     let t = |key| translate(key, language);
-    let accent = NavTab::AppUninstaller.accent_color(theme);
+    let accent = theme.accent();
 
     if page_header_with_icon(
         ui,
@@ -287,7 +286,7 @@ fn render_detail(
     };
 
     let running = app.is_running;
-    let uninstall_available = AUTOMATED_UNINSTALL_AVAILABLE && !running;
+    let uninstall_available = app.ownership.uninstall_supported() && !running;
     ui.horizontal(|ui| {
         app_icon(ui, &mut state.icons, &app.path, DETAIL_ICON_SIZE, accent);
         ui.vertical(|ui| {
@@ -314,36 +313,17 @@ fn render_detail(
             );
         });
     });
-    ui.add_space(10.0);
+    ui.add_space(8.0);
     ui.horizontal(|ui| {
-        badge_pill(
-            ui,
-            if AUTOMATED_UNINSTALL_AVAILABLE {
-                theme.success().gamma_multiply(0.16)
-            } else {
-                theme.elevated_bg()
-            },
-            if AUTOMATED_UNINSTALL_AVAILABLE {
-                theme.success()
-            } else {
-                theme.text_secondary()
-            },
-            if AUTOMATED_UNINSTALL_AVAILABLE {
-                t("Manager-backed")
-            } else {
-                t("Manual removal")
-            },
-        );
+        let (badge_label, badge_tint) = ownership_badge(&app.ownership, theme, language);
+        badge_pill(ui, theme.elevated_bg(), badge_tint, badge_label);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if gradient_button(
-                ui,
-                theme,
-                t("Uninstall Application"),
-                uninstall_available,
-                danger_gradient(theme),
-            )
-            .clicked()
-            {
+            let action_label = if app.ownership.uses_manager() {
+                t("Uninstall with Homebrew")
+            } else {
+                t("Uninstall Application")
+            };
+            if danger_button(ui, theme, action_label, uninstall_available).clicked() {
                 let components = state
                     .app_components
                     .iter()
@@ -369,7 +349,7 @@ fn render_detail(
             .size(11.5),
         );
     }
-    if !AUTOMATED_UNINSTALL_AVAILABLE {
+    if let Some(note) = ownership_note(&app.ownership, language) {
         egui::Frame::NONE
             .fill(theme.elevated_bg())
             .corner_radius(theme.corner_radius_sm())
@@ -377,24 +357,10 @@ fn render_detail(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.add(
-                    egui::Label::new(
-                        RichText::new(t(
-                            "Automated uninstall is unavailable because MacMaid cannot prove which package manager owns this application. Remove it with the tool that installed it.",
-                        ))
-                        .color(theme.text_secondary())
-                        .size(11.0),
-                    )
-                    .wrap(),
+                    egui::Label::new(RichText::new(note).color(theme.text_secondary()).size(11.0))
+                        .wrap(),
                 );
             });
-    }
-    if app.brew_cask.is_some() {
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(t("Homebrew cask name match, not ownership proof"))
-                .color(theme.text_secondary())
-                .size(11.0),
-        );
     }
 
     ui.add_space(10.0);
@@ -447,7 +413,7 @@ fn render_detail(
                 egui::Frame::NONE
                     .fill(theme.elevated_bg())
                     .corner_radius(theme.corner_radius_sm())
-                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .inner_margin(egui::Margin::symmetric(8, 4))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -483,15 +449,55 @@ fn render_detail(
                                             .size(10.0)
                                             .color(theme.text_secondary()),
                                     )
-                                    .truncate(),
+                                    .wrap(),
                                 )
                                 .on_hover_text(&component.path);
                             });
                         });
                     });
-                ui.add_space(4.0);
             }
         });
+}
+
+/// Short ownership badge: the evidence MacMaid established during the scan.
+fn ownership_badge<'a>(
+    ownership: &'a AppOwnership,
+    theme: &ThemeMode,
+    language: Language,
+) -> (&'a str, egui::Color32) {
+    match ownership {
+        AppOwnership::Homebrew { .. } => (translate("Homebrew", language), theme.text_secondary()),
+        AppOwnership::AppStore => (translate("App Store", language), theme.text_secondary()),
+        AppOwnership::Package { .. } => (translate("Package", language), theme.warning()),
+        AppOwnership::Unknown => (translate("Unverified", language), theme.warning()),
+        AppOwnership::Unmanaged => (
+            translate("User-installed", language),
+            theme.text_secondary(),
+        ),
+    }
+}
+
+/// The sentence shown under the action when the route needs an explanation.
+fn ownership_note(ownership: &AppOwnership, language: Language) -> Option<String> {
+    let t = |key| translate(key, language);
+    match ownership {
+        AppOwnership::Homebrew { token } => Some(format!(
+            "{} brew uninstall --cask {token}",
+            t("Managed by Homebrew. The reviewed uninstall is permanent and runs")
+        )),
+        AppOwnership::Package { id } => Some(format!(
+            "{} {id}. {}",
+            t("Installed by the package"),
+            t("macOS has no supported uninstall for a pkg receipt, so MacMaid will not remove it behind the package manager's back.")
+        )),
+        AppOwnership::Unknown => Some(
+            t("MacMaid could not verify how this application was installed, so removal is unavailable.")
+                .to_string(),
+        ),
+        AppOwnership::AppStore | AppOwnership::Unmanaged => Some(
+            t("The bundle and selected leftovers move to Trash and remain recoverable.").to_string(),
+        ),
+    }
 }
 
 fn component_title(label: &str, language: Language) -> &str {
@@ -508,7 +514,7 @@ fn app_row(
     action: &mut AppUninstallerAction,
 ) {
     let selected = state.selected_app_index == Some(index);
-    let accent = NavTab::AppUninstaller.accent_color(theme);
+    let accent = theme.accent();
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(row_width, ROW_HEIGHT), egui::Sense::click());
     let fill = if selected {

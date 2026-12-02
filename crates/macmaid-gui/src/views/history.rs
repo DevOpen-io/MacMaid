@@ -37,7 +37,7 @@ pub fn render_history_view(
 ) -> HistoryAction {
     let mut action = HistoryAction::None;
     let t = |key| translate(key, language);
-    let accent = NavTab::History.accent_color(theme);
+    let accent = theme.accent();
 
     if page_header_with_icon(
         ui,
