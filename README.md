@@ -46,7 +46,7 @@ English and Turkish, in light and dark appearance.
 ## Requirements
 
 - macOS 13 Ventura or newer
-- Apple Silicon for the packaged DMG / Homebrew build
+- Apple Silicon or Intel: the packaged DMG / Homebrew build is universal (arm64 + x86_64)
 - Rust 1.87+ to build from source
 - Full Disk Access is optional
 
@@ -84,6 +84,7 @@ imported on first launch.
 make check                  # fmt, clippy and tests
 make build-app              # build MacMaid.app
 make dmg                    # build the DMG
+BUILD_ARCH=universal make dmg  # build the universal (arm64 + x86_64) release DMG
 ./scripts/test-sandboxed.sh # full suite with network and write isolation
 ```
 

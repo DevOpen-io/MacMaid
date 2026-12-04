@@ -41,23 +41,7 @@ impl Doctor {
         });
 
         // 2. Architecture
-        let arch = std::env::consts::ARCH;
-        checks.push(DiagnosticCheck {
-            id: "architecture".into(),
-            title: "System Architecture".into(),
-            status: if arch == "aarch64" {
-                "ok".into()
-            } else {
-                "warning".into()
-            },
-            value: arch.to_string(),
-            detail: if arch == "aarch64" {
-                "Apple Silicon native execution"
-            } else {
-                "Intel x86_64 architecture"
-            }
-            .into(),
-        });
+        checks.push(Self::architecture_check(std::env::consts::ARCH));
 
         // 3. Full Disk Access probe
         let perm = macos_permission_report();
@@ -139,5 +123,52 @@ impl Doctor {
         });
 
         checks
+    }
+
+    /// Architecture diagnostic for a Rust `std::env::consts::ARCH` value.
+    ///
+    /// The release build is universal (arm64 + x86_64), so both Apple Silicon and Intel are
+    /// supported and report `ok`. Any other architecture is outside the supported matrix.
+    pub fn architecture_check(arch: &str) -> DiagnosticCheck {
+        let (status, detail) = match arch {
+            "aarch64" => ("ok", "Apple Silicon native execution"),
+            "x86_64" => ("ok", "Intel native execution"),
+            _ => ("warning", "Unsupported CPU architecture"),
+        };
+        DiagnosticCheck {
+            id: "architecture".into(),
+            title: "System Architecture".into(),
+            status: status.into(),
+            value: arch.to_string(),
+            detail: detail.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Doctor;
+
+    #[test]
+    fn apple_silicon_and_intel_are_both_supported_architectures() {
+        for arch in ["aarch64", "x86_64"] {
+            let check = Doctor::architecture_check(arch);
+            assert_eq!(check.id, "architecture");
+            assert_eq!(check.status, "ok", "{arch} must not be flagged");
+            assert_eq!(check.value, arch);
+        }
+    }
+
+    #[test]
+    fn unknown_architecture_is_flagged() {
+        let check = Doctor::architecture_check("powerpc");
+        assert_eq!(check.status, "warning");
+        assert_eq!(check.value, "powerpc");
+    }
+
+    #[test]
+    fn diagnostics_report_the_running_architecture_as_supported() {
+        let check = Doctor::architecture_check(std::env::consts::ARCH);
+        assert_eq!(check.status, "ok");
     }
 }
