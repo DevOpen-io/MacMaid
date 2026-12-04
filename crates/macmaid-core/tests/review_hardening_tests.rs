@@ -9,7 +9,8 @@
 mod isolated_home;
 
 use macmaid_core::cleaner::Cleaner;
-use macmaid_core::developer::DeveloperStorageCenter;
+use macmaid_core::container_runtimes::ContainerRuntimeInventory;
+use macmaid_core::developer::{DeveloperSection, DeveloperStorageCenter};
 use macmaid_core::duplicates::{redundant_copies, DuplicateFinder, DuplicateGroup};
 use macmaid_core::large_files::LargeOldFileScanner;
 use macmaid_core::models::{
@@ -356,6 +357,87 @@ fn developer_revalidation_list_covers_every_cleanable_section() {
             .any(|path| path.ends_with("pypoetry") || path.ends_with("virtualenvs")),
         "Poetry virtual environments must never be a cleanable section"
     );
+}
+
+#[test]
+fn container_runtime_data_can_never_be_staged_for_deletion() {
+    const TEST_NAME: &str = "container_runtime_data_can_never_be_staged_for_deletion";
+    if !isolated_home::run_in_child(TEST_NAME) {
+        return;
+    }
+    let home = prepared_home();
+    for relative in [
+        "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw",
+        "Library/Group Containers/HUAQ24HBR6.dev.orbstack/data/data.img",
+        ".orbstack/config/docker.json",
+        ".colima/default/colima.yaml",
+        ".colima/_lima/colima/disk",
+        ".colima/_lima/_disks/colima/datadisk",
+        ".lima/dev/lima.yaml",
+        ".lima/dev/disk",
+    ] {
+        write(&home.join(relative), &[7u8; 8192]);
+    }
+
+    let runtimes = ContainerRuntimeInventory::scan(None).expect("inventory");
+    let data_paths: Vec<PathBuf> = runtimes
+        .iter()
+        .flat_map(|runtime| runtime.data_paths.iter().cloned())
+        .collect();
+    assert_eq!(runtimes.len(), 4, "{runtimes:?}");
+    assert_eq!(data_paths.len(), 7, "{data_paths:?}");
+
+    let cleanable_roots = DeveloperStorageCenter::cleanable_section_paths();
+    let developer_paths: Vec<PathBuf> = DeveloperStorageCenter::scan_storage(None)
+        .into_iter()
+        .filter_map(|section| section.path.map(PathBuf::from))
+        .collect();
+    let service = OperationService::default();
+    for path in &data_paths {
+        assert!(
+            !cleanable_roots
+                .iter()
+                .any(|root| path.starts_with(root) || root.starts_with(path)),
+            "{} overlaps a cleanable developer root",
+            path.display()
+        );
+        assert!(
+            !developer_paths
+                .iter()
+                .any(|section| path.starts_with(section) || section.starts_with(path)),
+            "{} must not surface as a developer section",
+            path.display()
+        );
+        assert!(
+            DeveloperStorageCenter::validate_developer_path(path).is_err(),
+            "{} must fail developer path validation",
+            path.display()
+        );
+
+        // A forged section that claims the runtime data is a cleanable cache.
+        let forged = DeveloperSection {
+            name: "Forged runtime cache".into(),
+            path: Some(path.to_string_lossy().into_owned()),
+            bytes: 8192,
+            description: "forged".into(),
+            cleanable: true,
+            action_type: "delete_children".into(),
+        };
+        assert!(
+            service.stage_developer_clean(forged.clone()).is_err(),
+            "{} must not be stageable",
+            path.display()
+        );
+        assert!(DeveloperStorageCenter::clean_section(&forged, &Cleaner::default()).is_err());
+    }
+    for relative in [
+        "Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw",
+        "Library/Group Containers/HUAQ24HBR6.dev.orbstack/data/data.img",
+        ".colima/_lima/_disks/colima/datadisk",
+        ".lima/dev/disk",
+    ] {
+        assert!(home.join(relative).exists(), "{relative} must survive");
+    }
 }
 
 // ──────────────────────────────────────────────

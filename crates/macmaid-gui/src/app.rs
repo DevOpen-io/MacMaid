@@ -45,7 +45,11 @@ use macmaid_core::apps::{AppComponent, ApplicationManager, InstalledApplication}
 use macmaid_core::browser_storage::{BrowserProfileReport, BrowserStorageInspector};
 use macmaid_core::cancellation::CancellationToken;
 use macmaid_core::config::{AppSettings, Config};
+use macmaid_core::container_runtimes::{ContainerRuntime, ContainerRuntimeInventory};
 use macmaid_core::developer::{DeveloperSection, DeveloperStorageCenter};
+
+/// Cleanable developer sections plus the read-only container runtime inventory.
+type DeveloperScan = (Vec<DeveloperSection>, Vec<ContainerRuntime>);
 use macmaid_core::doctor::{DiagnosticCheck, Doctor};
 use macmaid_core::duplicates::DuplicateFinder;
 use macmaid_core::i18n::{translate, Language};
@@ -90,7 +94,7 @@ enum WorkerMessage {
     AppComponentsLoaded(u64, String, Vec<AppComponent>),
     DiskStatsLoaded(Option<DiskStats>),
     PurgeScanned(u64, Result<Vec<ProjectArtifact>, String>),
-    DeveloperScanned(u64, Result<Vec<DeveloperSection>, String>),
+    DeveloperScanned(u64, Result<DeveloperScan, String>),
     MemorySampled(Result<Vec<ProcessInfo>, String>),
     TreemapUpdated {
         generation: u64,
@@ -422,8 +426,14 @@ impl MacMaidGuiApp {
             .begin(ScanScope::DeveloperStorage)
             .generation();
         self.spawn(ctx, move |tx| {
-            let result = std::panic::catch_unwind(|| DeveloperStorageCenter::scan_storage(None))
-                .map_err(|_| "developer scanner panicked".to_string());
+            let result = std::panic::catch_unwind(|| {
+                let sections = DeveloperStorageCenter::scan_storage(None);
+                // The runtime inventory is information only; a failure there must not hide the
+                // cleanable caches, so it degrades to an empty list.
+                let runtimes = ContainerRuntimeInventory::scan(None).unwrap_or_default();
+                (sections, runtimes)
+            })
+            .map_err(|_| "developer scanner panicked".to_string());
             let _ = tx.send(WorkerMessage::DeveloperScanned(generation, result));
         });
     }
@@ -913,9 +923,10 @@ impl MacMaidGuiApp {
                     }
                     self.developer_state.is_scanning = false;
                     match result {
-                        Ok(sections) => {
+                        Ok((sections, runtimes)) => {
                             self.developer_state.has_scanned = true;
                             self.developer_state.sections = sections;
+                            self.developer_state.runtimes = runtimes;
                         }
                         Err(error) => self.set_error(error),
                     }

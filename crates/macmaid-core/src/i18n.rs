@@ -341,6 +341,35 @@ static TRANSLATIONS_TR: std::sync::LazyLock<HashMap<&'static str, &'static str>>
             ("Installer files", "Yükleyici dosyaları"),
             ("Diagnostic Reports", "Tanılama Raporları"),
             ("Information only", "Yalnızca bilgi"),
+            // Container runtimes (Developer Storage, information only)
+            ("Container Runtimes", "Konteyner Çalışma Ortamları"),
+            (
+                "Runtime data is managed by its own tool and is never cleaned here.",
+                "Çalışma ortamı verileri kendi aracı tarafından yönetilir ve burada asla temizlenmez.",
+            ),
+            ("Docker Desktop", "Docker Desktop"),
+            ("OrbStack", "OrbStack"),
+            ("Colima", "Colima"),
+            ("Lima", "Lima"),
+            ("Running", "Çalışıyor"),
+            ("Stopped", "Durduruldu"),
+            ("Images", "İmajlar"),
+            ("Containers", "Konteynerler"),
+            ("Local Volumes", "Yerel Birimler"),
+            ("Build Cache", "Derleme Önbelleği"),
+            ("reclaimable", "geri kazanılabilir"),
+            (
+                "Docker engine is not running; showing disk usage only.",
+                "Docker motoru çalışmıyor; yalnızca disk kullanımı gösteriliyor.",
+            ),
+            (
+                "Docker CLI not found; showing disk usage only.",
+                "Docker komut satırı aracı bulunamadı; yalnızca disk kullanımı gösteriliyor.",
+            ),
+            (
+                "Docker did not return readable usage; showing disk usage only.",
+                "Docker okunabilir bir kullanım bilgisi döndürmedi; yalnızca disk kullanımı gösteriliyor.",
+            ),
             ("Cache", "Önbellek"),
             ("Logs", "Günlükler"),
             ("Saved State", "Kaydedilmiş Durum"),
@@ -863,5 +892,48 @@ mod tests {
             network.contains("only run when you start them"),
             "network access must stay user initiated"
         );
+    }
+
+    #[test]
+    fn container_runtime_labels_and_states_are_catalogued() {
+        use crate::container_runtimes::{DockerResourceKind, RuntimeKind};
+        for kind in [
+            RuntimeKind::DockerDesktop,
+            RuntimeKind::OrbStack,
+            RuntimeKind::Colima,
+            RuntimeKind::Lima,
+        ] {
+            assert!(
+                TRANSLATIONS_TR.contains_key(kind.display_name()),
+                "runtime product names must be catalogued: {}",
+                kind.display_name()
+            );
+        }
+        let mut keys: Vec<&str> = [
+            DockerResourceKind::Images,
+            DockerResourceKind::Containers,
+            DockerResourceKind::LocalVolumes,
+            DockerResourceKind::BuildCache,
+        ]
+        .iter()
+        .map(|kind| kind.label())
+        .collect();
+        keys.extend([
+            "Container Runtimes",
+            "Runtime data is managed by its own tool and is never cleaned here.",
+            "Running",
+            "Stopped",
+            "reclaimable",
+            "Docker engine is not running; showing disk usage only.",
+            "Docker CLI not found; showing disk usage only.",
+            "Docker did not return readable usage; showing disk usage only.",
+        ]);
+        for key in keys {
+            assert_ne!(
+                translate(key, Language::Turkish),
+                key,
+                "every container runtime string needs a Turkish entry: {key}"
+            );
+        }
     }
 }
