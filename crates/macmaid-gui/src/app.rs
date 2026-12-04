@@ -2473,7 +2473,18 @@ mod tests {
 
         assert!(app.treemap_cache.is_empty());
         assert!(app.treemap_state.items.is_empty());
-        assert!(app.treemap_state.is_scanning || app.treemap_state.pending_refresh);
+
+        // The refresh starts a real walk of the missing directory. That walk can fail and be
+        // drained inside the same `poll_workers` call, so whether it is still running at this
+        // point depends on thread timing. Wait for its terminal message instead: the listing
+        // shown before the operation was complete, so only a walk the refresh actually started,
+        // in the current epoch, can settle the canvas as failed.
+        wait_for_treemap_worker(&mut app, &ctx);
+        assert!(
+            app.treemap_state.items.walk_failed,
+            "the failed operation must start a replacement walk of the visible directory"
+        );
+        assert!(app.treemap_cache.is_empty());
     }
 
     fn staged_snapshot_review() -> StagedOperation {
