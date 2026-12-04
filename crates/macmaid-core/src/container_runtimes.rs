@@ -252,12 +252,21 @@ impl ContainerRuntimeInventory {
         layouts.extend(colima_layouts(home));
         layouts.extend(lima_layouts(home));
 
-        // A data root reached through a symlinked ancestor would let the walk leave the
-        // runtime's own folders, so it is dropped before anything below it is measured.
+        // Discovery only lists and returns paths whose every component below `home` is a real
+        // directory. This boundary re-checks that before anything is measured or probed, so a
+        // symlinked ancestor can neither widen the walk nor point a probe at another process.
+        let inside_home = |path: &Path| no_symlink_below(home, path);
+        let probe_target_inside_home = |path: &Path| no_symlinked_component(home, path);
         for layout in &mut layouts {
-            layout
-                .data_paths
-                .retain(|path| no_symlink_below(home, path));
+            layout.data_paths.retain(|path| inside_home(path));
+            layout.docker_socket = layout
+                .docker_socket
+                .take()
+                .filter(|p| probe_target_inside_home(p));
+            layout.pid_file = layout
+                .pid_file
+                .take()
+                .filter(|p| probe_target_inside_home(p));
         }
         layouts.retain(|layout| !layout.data_paths.is_empty());
 
@@ -348,17 +357,46 @@ fn no_symlink_below(home: &Path, path: &Path) -> bool {
     true
 }
 
+/// Whether `path` lies below `home` with no existing component below `home` being a symlink.
+/// Components that do not exist yet are accepted: nothing can be followed through them, and a
+/// probe of a missing socket or pid file simply finds nothing. Used for probe targets, which
+/// need not exist; data roots must exist and use [`no_symlink_below`].
+fn no_symlinked_component(home: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(home) else {
+        return false;
+    };
+    let mut current = home.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => return false,
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 /// A directory that exists and is not itself a symlink.
 fn real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
 }
 
-fn real_dirs(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
-    paths.into_iter().filter(|path| real_dir(path)).collect()
+/// The paths that are real directories reached without a symlinked component below `home`.
+fn real_dirs(home: &Path, paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .filter(|path| no_symlink_below(home, path))
+        .collect()
 }
 
-/// Names of the real subdirectories of `dir`, excluding `_`- and `.`-prefixed entries.
-fn instance_names(dir: &Path) -> BTreeSet<String> {
+/// Names of the real subdirectories of `dir`, excluding `_`- and `.`-prefixed entries. A `dir`
+/// reached through a symlinked component below `home` is never listed.
+fn instance_names(home: &Path, dir: &Path) -> BTreeSet<String> {
+    if !no_symlink_below(home, dir) {
+        return BTreeSet::new();
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return BTreeSet::new();
     };
@@ -379,7 +417,7 @@ fn read_pid(path: &Path) -> Option<i32> {
 }
 
 fn docker_desktop_layout(home: &Path) -> Option<RuntimeLayout> {
-    let data_paths = real_dirs([home.join(DOCKER_DESKTOP_VMS)]);
+    let data_paths = real_dirs(home, [home.join(DOCKER_DESKTOP_VMS)]);
     if data_paths.is_empty() {
         return None;
     }
@@ -393,7 +431,10 @@ fn docker_desktop_layout(home: &Path) -> Option<RuntimeLayout> {
 }
 
 fn orbstack_layout(home: &Path) -> Option<RuntimeLayout> {
-    let data_paths = real_dirs([home.join(ORBSTACK_GROUP_CONTAINER), home.join(".orbstack")]);
+    let data_paths = real_dirs(
+        home,
+        [home.join(ORBSTACK_GROUP_CONTAINER), home.join(".orbstack")],
+    );
     if data_paths.is_empty() {
         return None;
     }
@@ -412,7 +453,7 @@ fn orbstack_layout(home: &Path) -> Option<RuntimeLayout> {
 fn colima_layouts(home: &Path) -> Vec<RuntimeLayout> {
     let colima_home = [home.join(".colima"), home.join(".config/colima")]
         .into_iter()
-        .find(|candidate| real_dir(candidate));
+        .find(|candidate| no_symlink_below(home, candidate));
     let Some(colima_home) = colima_home else {
         return Vec::new();
     };
@@ -420,11 +461,11 @@ fn colima_layouts(home: &Path) -> Vec<RuntimeLayout> {
 
     // A profile directory is recognised by its `colima.yaml`; an instance left behind in the
     // Lima home without its profile directory is still reported so its disk is not hidden.
-    let mut profiles: BTreeSet<String> = instance_names(&colima_home)
+    let mut profiles: BTreeSet<String> = instance_names(home, &colima_home)
         .into_iter()
         .filter(|name| real_file(&colima_home.join(name).join("colima.yaml")))
         .collect();
-    for instance in instance_names(&lima_home) {
+    for instance in instance_names(home, &lima_home) {
         if let Some(profile) = colima_profile_for_instance(&instance) {
             profiles.insert(profile);
         }
@@ -438,11 +479,14 @@ fn colima_layouts(home: &Path) -> Vec<RuntimeLayout> {
             let instance_dir = lima_home.join(&instance);
             RuntimeLayout {
                 kind: RuntimeKind::Colima,
-                data_paths: real_dirs([
-                    config_dir.clone(),
-                    instance_dir.clone(),
-                    lima_home.join("_disks").join(&instance),
-                ]),
+                data_paths: real_dirs(
+                    home,
+                    [
+                        config_dir.clone(),
+                        instance_dir.clone(),
+                        lima_home.join("_disks").join(&instance),
+                    ],
+                ),
                 docker_socket: Some(config_dir.join("docker.sock")),
                 pid_file: Some(instance_dir.join("ha.pid")),
                 profile: Some(profile),
@@ -481,17 +525,17 @@ fn colima_profile_for_instance(instance: &str) -> Option<String> {
 /// no current owner are reported together as one entry without a profile instead of vanishing.
 fn lima_layouts(home: &Path) -> Vec<RuntimeLayout> {
     let lima_home = home.join(".lima");
-    if !real_dir(&lima_home) {
+    if !no_symlink_below(home, &lima_home) {
         return Vec::new();
     }
-    let instances: BTreeSet<String> = instance_names(&lima_home)
+    let instances: BTreeSet<String> = instance_names(home, &lima_home)
         .into_iter()
         .filter(|name| real_file(&lima_home.join(name).join("lima.yaml")))
         .collect();
     let disks_dir = lima_home.join("_disks");
     let mut disks: Vec<(String, PathBuf)> = Vec::new();
     let mut unattached: Vec<PathBuf> = Vec::new();
-    for disk in instance_names(&disks_dir) {
+    for disk in instance_names(home, &disks_dir) {
         let disk_dir = disks_dir.join(&disk);
         let owner = std::fs::read_link(disk_dir.join("in_use_by"))
             .ok()
@@ -516,14 +560,14 @@ fn lima_layouts(home: &Path) -> Vec<RuntimeLayout> {
             );
             RuntimeLayout {
                 kind: RuntimeKind::Lima,
-                data_paths: real_dirs(paths),
+                data_paths: real_dirs(home, paths),
                 docker_socket: Some(instance_dir.join("sock/docker.sock")),
                 pid_file: Some(instance_dir.join("ha.pid")),
                 profile: Some(instance),
             }
         })
         .collect();
-    let unattached = real_dirs(unattached);
+    let unattached = real_dirs(home, unattached);
     if !unattached.is_empty() {
         layouts.push(RuntimeLayout {
             kind: RuntimeKind::Lima,

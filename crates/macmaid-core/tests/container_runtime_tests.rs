@@ -587,3 +587,61 @@ fn an_unreadable_directory_marks_the_size_as_incomplete() {
     let readable = detect(&home, &FakeProbe::default());
     assert!(readable[0].disk_complete);
 }
+
+#[test]
+fn discovery_and_probes_never_go_through_a_symlinked_ancestor() {
+    let (_dir, home) = fixture_home();
+    let (_outside_dir, outside) = fixture_home();
+    // A valid Colima profile whose private Lima home is a symlink to an unrelated folder.
+    write(&home.join(".colima/default/colima.yaml"), 512);
+    write(&outside.join("colima/ha.pid"), 0);
+    fs::write(outside.join("colima/ha.pid"), "4242").expect("pid");
+    fs::create_dir_all(outside.join("colima-ghost")).expect("ghost instance");
+    // A real folder without `colima.yaml` is a profile only if the link is listed.
+    fs::create_dir_all(home.join(".colima/ghost")).expect("ghost profile dir");
+    symlink(&outside, home.join(".colima/_lima")).expect("lima link");
+    // Docker Desktop data is real, but its socket directory is reached through a symlink.
+    write(
+        &home.join("Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw"),
+        4096,
+    );
+    fs::create_dir_all(outside.join("docker/run")).expect("run dir");
+    symlink(outside.join("docker"), home.join(".docker")).expect("docker link");
+
+    let probe = FakeProbe {
+        open_sockets: HashSet::from([home.join(".docker/run/docker.sock")]),
+        alive_pids: HashSet::from([4242]),
+        df: ok(DF_JSONL),
+        ..FakeProbe::default()
+    };
+    let runtimes = detect(&home, &probe);
+
+    let colima: Vec<_> = runtimes
+        .iter()
+        .filter(|runtime| runtime.kind == RuntimeKind::Colima)
+        .collect();
+    assert_eq!(
+        colima.len(),
+        1,
+        "an instance listed through the link became a profile"
+    );
+    assert_eq!(colima[0].profile.as_deref(), Some("default"));
+    assert_eq!(colima[0].data_paths, vec![home.join(".colima/default")]);
+    assert_eq!(
+        colima[0].state,
+        RuntimeState::Stopped,
+        "a pid file read through the link marked the runtime running"
+    );
+
+    let docker = runtimes
+        .iter()
+        .find(|runtime| runtime.kind == RuntimeKind::DockerDesktop)
+        .expect("docker desktop");
+    assert_eq!(docker.state, RuntimeState::Stopped);
+    assert_eq!(docker.docker_socket, None);
+    assert_eq!(docker.docker_usage, DockerUsage::NotRunning);
+    assert!(
+        probe.df_calls.borrow().is_empty(),
+        "a socket behind a link was queried"
+    );
+}
