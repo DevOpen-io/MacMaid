@@ -2,6 +2,10 @@
 //! developer-only screenshot harness. Nothing here scans the real filesystem.
 
 use macmaid_core::apps::{AppComponent, AppOwnership, InstalledApplication};
+use macmaid_core::container_runtimes::{
+    ContainerRuntime, DockerResourceKind, DockerResourceUsage, DockerUsage, RuntimeKind,
+    RuntimeState,
+};
 use macmaid_core::developer::DeveloperSection;
 use macmaid_core::duplicates::DuplicateGroup;
 use macmaid_core::large_files::LargeOldFile;
@@ -435,7 +439,48 @@ pub fn populated_developer_state() -> DeveloperStorageViewState {
                 action_type: "delete_children".to_string(),
             })
             .collect(),
+        runtimes: container_runtimes(),
     }
+}
+
+/// One running runtime with a Docker breakdown and one stopped runtime with disk usage only.
+pub fn container_runtimes() -> Vec<ContainerRuntime> {
+    let usage = |kind, size_bytes, reclaimable_bytes| DockerResourceUsage {
+        kind,
+        total_count: Some(3),
+        active: Some(1),
+        size_bytes,
+        reclaimable_bytes,
+    };
+    vec![
+        ContainerRuntime {
+            kind: RuntimeKind::OrbStack,
+            profile: None,
+            data_paths: vec![PathBuf::from(
+                "~/Library/Group Containers/HUAQ24HBR6.dev.orbstack/data",
+            )],
+            disk_bytes: 9_663_676_416,
+            disk_complete: true,
+            state: RuntimeState::Running,
+            docker_socket: Some(PathBuf::from("~/.orbstack/run/docker.sock")),
+            docker_usage: DockerUsage::Available(vec![
+                usage(DockerResourceKind::Images, 4_200_000_000, 1_900_000_000),
+                usage(DockerResourceKind::Containers, 120_000_000, 0),
+                usage(DockerResourceKind::LocalVolumes, 800_000_000, 300_000_000),
+                usage(DockerResourceKind::BuildCache, 2_100_000_000, 2_100_000_000),
+            ]),
+        },
+        ContainerRuntime {
+            kind: RuntimeKind::Colima,
+            profile: Some("default".into()),
+            data_paths: vec![PathBuf::from("~/.colima/_lima/colima")],
+            disk_bytes: 5_583_457_484,
+            disk_complete: true,
+            state: RuntimeState::Stopped,
+            docker_socket: Some(PathBuf::from("~/.colima/default/docker.sock")),
+            docker_usage: DockerUsage::NotRunning,
+        },
+    ]
 }
 
 pub fn populated_project_purge_state() -> ProjectPurgeViewState {

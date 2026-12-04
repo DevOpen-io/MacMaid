@@ -22,10 +22,78 @@ LOGO_PNG=$ROOT/assets/MacMaid-Logo.png
 ICONSET=$BUILD_DIR/MacMaid.iconset
 ICON_FILE=MacMaid.icns
 
-info "Building MacMaid desktop application ($VERSION)..."
-cargo build --release -p macmaid-gui
+# BUILD_ARCH selects the executable's architectures:
+#   native     host architecture only (default; fastest for local development)
+#   arm64      Apple Silicon slice
+#   x86_64     Intel slice
+#   universal  arm64 + x86_64 merged with lipo (release DMG and Homebrew cask)
+BUILD_ARCH=${BUILD_ARCH:-native}
 
-GUI_SRC="$ROOT/target/release/macmaid-gui"
+# rustc and every cc-built dependency read MACOSX_DEPLOYMENT_TARGET. It sets the Mach-O
+# LC_BUILD_VERSION minos that macOS enforces at launch, so it must match LSMinimumSystemVersion.
+MACOSX_DEPLOYMENT_TARGET=$MACOS_DEPLOYMENT_TARGET
+export MACOSX_DEPLOYMENT_TARGET
+
+rust_target() {
+  case "$1" in
+    arm64) printf '%s\n' aarch64-apple-darwin ;;
+    x86_64) printf '%s\n' x86_64-apple-darwin ;;
+    *) fail "Unsupported slice architecture: $1" ;;
+  esac
+}
+
+# Builds one slice and prints the path of its executable (build output goes to stderr).
+build_slice() {
+  target=$(rust_target "$1")
+  info "Building $1 slice ($target, macOS $MACOSX_DEPLOYMENT_TARGET)..." >&2
+  cargo build --release -p macmaid-gui --target "$target" >&2
+  slice="$ROOT/target/$target/release/macmaid-gui"
+  [ -f "$slice" ] || fail "Rust GUI binary not found at $slice"
+  printf '%s\n' "$slice"
+}
+
+# Fails unless every expected slice is present and targets exactly MACOSX_DEPLOYMENT_TARGET.
+# A newer minos would make macOS refuse to launch the app on the oldest supported release.
+verify_executable() {
+  executable=$1
+  shift
+  archs=$(lipo -archs "$executable") || fail "Could not read architectures of $executable"
+  for arch in "$@"; do
+    case " $archs " in
+      *" $arch "*) ;;
+      *) fail "Executable is missing the $arch slice (found: $archs)" ;;
+    esac
+    minos=$(vtool -arch "$arch" -show-build "$executable" | awk '$1 == "minos" {print $2; exit}')
+    [ "$minos" = "$MACOSX_DEPLOYMENT_TARGET" ] ||
+      fail "$arch slice targets macOS ${minos:-unknown}, expected $MACOSX_DEPLOYMENT_TARGET"
+    info "Verified $arch slice: minos $minos"
+  done
+}
+
+info "Building MacMaid desktop application ($VERSION, $BUILD_ARCH)..."
+mkdir -p "$BUILD_DIR"
+case "$BUILD_ARCH" in
+  native)
+    cargo build --release -p macmaid-gui
+    GUI_SRC="$ROOT/target/release/macmaid-gui"
+    EXPECTED_ARCHS=$(uname -m)
+    ;;
+  arm64 | x86_64)
+    GUI_SRC=$(build_slice "$BUILD_ARCH")
+    EXPECTED_ARCHS=$BUILD_ARCH
+    ;;
+  universal)
+    ARM64_SLICE=$(build_slice arm64)
+    X86_64_SLICE=$(build_slice x86_64)
+    GUI_SRC="$BUILD_DIR/macmaid-gui-universal"
+    rm -f "$GUI_SRC"
+    lipo -create "$ARM64_SLICE" "$X86_64_SLICE" -output "$GUI_SRC"
+    EXPECTED_ARCHS="arm64 x86_64"
+    ;;
+  *)
+    fail "BUILD_ARCH must be native, arm64, x86_64 or universal (got: $BUILD_ARCH)"
+    ;;
+esac
 [ -f "$GUI_SRC" ] || fail "Rust GUI binary not found at $GUI_SRC"
 
 rm -rf "$APP_ROOT" "$BUILD_DIR/cli"
@@ -35,8 +103,11 @@ info "Staging native Rust macOS desktop application..."
 cp "$GUI_SRC" "$APP_MACOS/$APP_NAME"
 chmod 755 "$APP_MACOS/$APP_NAME"
 if command -v strip >/dev/null 2>&1; then
-  strip "$APP_MACOS/$APP_NAME" || true
+  strip "$APP_MACOS/$APP_NAME" || fail "strip failed for $APP_MACOS/$APP_NAME"
 fi
+# EXPECTED_ARCHS is a space-separated list of architecture names; word splitting is intended.
+# shellcheck disable=SC2086
+verify_executable "$APP_MACOS/$APP_NAME" $EXPECTED_ARCHS
 
 if [ -f "$LOGO_PNG" ]; then
   cp "$LOGO_PNG" "$APP_RESOURCES/MacMaid-Logo.png"
@@ -82,9 +153,10 @@ cat > "$APP_ROOT/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$APP_ROOT" >/dev/null 2>&1 || info "Ad-hoc codesign failed; continuing."
-fi
+# Sign last: lipo and strip above both rewrite the executable and would invalidate a signature.
+# Apple Silicon refuses to run an unsigned arm64 slice, so a signing failure is fatal.
+codesign --force --deep --sign - "$APP_ROOT" || fail "Ad-hoc codesign failed for $APP_ROOT"
+codesign --verify --strict "$APP_ROOT" || fail "Code signature verification failed for $APP_ROOT"
 
 touch "$APP_ROOT"
 info "Built native macOS application at $APP_ROOT"
