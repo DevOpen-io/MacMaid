@@ -1,5 +1,5 @@
 use crate::app_icons::{app_icon, AppIconCache};
-use crate::icons::{icon, Icon};
+use crate::icons::{icon, paint_icon, Icon};
 use crate::theme::{space, text, ThemeMode};
 use crate::views::sidebar::NavTab;
 use crate::views::widgets::{
@@ -11,7 +11,7 @@ use egui_extras::{Column, TableBuilder};
 use macmaid_core::i18n::{translate, Language};
 use macmaid_core::memory::{ProcessInfo, GROWTH_WINDOW_SECONDS};
 use macmaid_core::system::human_bytes;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub struct MemoryViewState {
     pub processes: Vec<ProcessInfo>,
@@ -22,6 +22,9 @@ pub struct MemoryViewState {
     /// PID plus start time, so a recycled PID never reopens the previous process.
     pub selected: Option<(u32, u64)>,
     pub icons: AppIconCache,
+    /// Bundles whose icon has already been requested, so a missing read is not retried every
+    /// frame.
+    pub requested_icons: HashSet<String>,
 }
 
 impl Default for MemoryViewState {
@@ -34,6 +37,7 @@ impl Default for MemoryViewState {
             has_loaded: false,
             selected: None,
             icons: AppIconCache::default(),
+            requested_icons: HashSet::new(),
         }
     }
 }
@@ -43,6 +47,9 @@ pub enum MemoryAction {
     Refresh,
     LoadIcon {
         bundle_path: String,
+    },
+    LoadIcons {
+        bundle_paths: Vec<String>,
     },
     StageTerminate {
         process: Box<ProcessInfo>,
@@ -182,6 +189,22 @@ pub fn render_memory_view(
                     .is_some_and(|app| app.to_lowercase().contains(&query))
         })
         .collect::<Vec<_>>();
+
+    // Every visible row shows its parent application's icon. Reads happen off the render thread
+    // and only for bundles that are not in the cache yet.
+    let mut missing_icons: Vec<String> = Vec::new();
+    for process in &filtered {
+        if let Some(bundle) = &process.bundle_path {
+            if !state.icons.contains(bundle) && state.requested_icons.insert(bundle.clone()) {
+                missing_icons.push(bundle.clone());
+            }
+        }
+    }
+    if !missing_icons.is_empty() && matches!(action, MemoryAction::None) {
+        action = MemoryAction::LoadIcons {
+            bundle_paths: missing_icons,
+        };
+    }
 
     if filtered.is_empty() {
         rich_empty_state(
@@ -359,44 +382,49 @@ fn process_table(
                 let is_selected = selected
                     .is_some_and(|(pid, start)| pid == process.pid && start == process.start_time);
                 row.col(|ui| {
-                    ui.vertical(|ui| {
-                        if ui
-                            .selectable_label(
-                                is_selected,
-                                RichText::new(&process.name).size(text::DESCRIPTION),
-                            )
-                            .clicked()
-                        {
-                            *selected = Some((process.pid, process.start_time));
-                            if let Some(bundle) = &process.bundle_path {
-                                if !icons.contains(bundle) {
-                                    *action = MemoryAction::LoadIcon {
-                                        bundle_path: bundle.clone(),
-                                    };
+                    ui.horizontal(|ui| {
+                        row_icon(ui, theme, icons, process.bundle_path.as_deref());
+                        ui.vertical(|ui| {
+                            if ui
+                                .selectable_label(
+                                    is_selected,
+                                    RichText::new(&process.name).size(text::DESCRIPTION),
+                                )
+                                .clicked()
+                            {
+                                *selected = Some((process.pid, process.start_time));
+                                if let Some(bundle) = &process.bundle_path {
+                                    if !icons.contains(bundle) {
+                                        *action = MemoryAction::LoadIcon {
+                                            bundle_path: bundle.clone(),
+                                        };
+                                    }
                                 }
                             }
-                        }
-                        let parent = process.application.clone().unwrap_or_else(|| {
-                            local_category(process.category.as_str(), language).to_string()
+                            let parent = process.application.clone().unwrap_or_else(|| {
+                                local_category(process.category.as_str(), language).to_string()
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} {} · {} · {}",
+                                        t("PID"),
+                                        process.pid,
+                                        parent,
+                                        process_status(process, language)
+                                    ))
+                                    .size(10.0)
+                                    .color(
+                                        if process.growing {
+                                            theme.warning()
+                                        } else {
+                                            theme.text_secondary()
+                                        },
+                                    ),
+                                )
+                                .truncate(),
+                            );
                         });
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "{} {} · {} · {}",
-                                    t("PID"),
-                                    process.pid,
-                                    parent,
-                                    process_status(process, language)
-                                ))
-                                .size(10.0)
-                                .color(if process.growing {
-                                    theme.warning()
-                                } else {
-                                    theme.text_secondary()
-                                }),
-                            )
-                            .truncate(),
-                        );
                     });
                 });
                 row.col(|ui| {
@@ -475,7 +503,11 @@ fn detail_panel(
                         bundle_path: bundle.clone(),
                     };
                 }
-                app_icon(ui, icons, bundle, 44.0, accent);
+                if icons.contains(bundle) {
+                    app_icon(ui, icons, bundle, 44.0, accent);
+                } else {
+                    icon(ui, Icon::Memory, accent, 40.0);
+                }
             } else {
                 icon(ui, Icon::Memory, accent, 40.0);
             }
@@ -655,6 +687,29 @@ fn meta_value(ui: &mut egui::Ui, theme: &ThemeMode, label: &str, value: &str) {
         .on_hover_text(value);
     });
     ui.add_space(space::MD);
+}
+
+/// One 20 px row icon: the bundle's real icon when the process belongs to an application, and a
+/// neutral glyph for system processes that have no bundle.
+fn row_icon(
+    ui: &mut egui::Ui,
+    theme: &ThemeMode,
+    icons: &mut AppIconCache,
+    bundle_path: Option<&str>,
+) {
+    if let Some(bundle) = bundle_path {
+        if icons.contains(bundle) {
+            app_icon(ui, icons, bundle, 20.0, theme.text_secondary());
+            return;
+        }
+    }
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), Sense::hover());
+    paint_icon(
+        ui.painter(),
+        rect.shrink(2.0),
+        Icon::Memory,
+        theme.text_secondary(),
+    );
 }
 
 /// Resident-memory history as a line graph. Missing or single-point history draws the empty

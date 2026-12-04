@@ -96,6 +96,7 @@ enum WorkerMessage {
         bundle_path: String,
         pixels: Option<BundleIconPixels>,
     },
+    MemoryIconsLoaded(Vec<(String, Option<BundleIconPixels>)>),
     TreemapUpdated {
         generation: u64,
         /// The exact path this walk started in, so its result can never be painted under another
@@ -960,6 +961,11 @@ impl MacMaidGuiApp {
                 } => {
                     self.memory_state.icons.store(&bundle_path, pixels);
                 }
+                WorkerMessage::MemoryIconsLoaded(icons) => {
+                    for (bundle_path, pixels) in icons {
+                        self.memory_state.icons.store(&bundle_path, pixels);
+                    }
+                }
                 WorkerMessage::TreemapUpdated {
                     generation,
                     path,
@@ -1426,6 +1432,22 @@ impl MacMaidGuiApp {
                         bundle_path,
                         pixels,
                     });
+                });
+            }
+            MemoryAction::LoadIcons { bundle_paths } => {
+                self.spawn(ctx, move |tx| {
+                    let icons = bundle_paths
+                        .into_iter()
+                        .map(|bundle_path| {
+                            let pixels = std::panic::catch_unwind(|| {
+                                crate::app_icons::read_bundle_icon(&bundle_path)
+                            })
+                            .ok()
+                            .flatten();
+                            (bundle_path, pixels)
+                        })
+                        .collect();
+                    let _ = tx.send(WorkerMessage::MemoryIconsLoaded(icons));
                 });
             }
         }

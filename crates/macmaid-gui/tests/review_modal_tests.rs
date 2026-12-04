@@ -743,6 +743,7 @@ fn populated_memory_state() -> MemoryViewState {
         has_loaded: true,
         selected: None,
         icons: Default::default(),
+        requested_icons: Default::default(),
     }
 }
 

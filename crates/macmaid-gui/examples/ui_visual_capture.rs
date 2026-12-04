@@ -473,10 +473,14 @@ impl CaptureApp {
                 terminal.growth_remaining_seconds = 0;
                 terminal.memory_history = series(94_000_000, 200_000, 13);
                 let mut icons = macmaid_gui::app_icons::AppIconCache::default();
-                if let Some(pixels) =
-                    macmaid_gui::app_icons::read_bundle_icon("/Applications/Safari.app")
-                {
-                    icons.store("/Applications/Safari.app", Some(pixels));
+                for bundle in [
+                    "/Applications/Safari.app",
+                    "/Applications/Xcode.app",
+                    "/Applications/Docker.app",
+                ] {
+                    if let Some(pixels) = macmaid_gui::app_icons::read_bundle_icon(bundle) {
+                        icons.store(bundle, Some(pixels));
+                    }
                 }
                 let mut state = macmaid_gui::views::memory::MemoryViewState {
                     processes: vec![
@@ -493,6 +497,7 @@ impl CaptureApp {
                     has_loaded: true,
                     selected: Some((812, 1_700_000_000)),
                     icons,
+                    requested_icons: Default::default(),
                 };
                 (
                     NavTab::MemoryManagement,
