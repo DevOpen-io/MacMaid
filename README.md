@@ -70,6 +70,18 @@ make prod-install
 open ~/Applications/MacMaid.app
 ```
 
+### Upgrading from 0.15.x
+
+0.23.0 is the first release of the native Rust application; it replaces the Python CLI, TUI and
+localhost Web UI. The desktop bundle is the only product surface.
+
+The configuration directory is unchanged: MacMaid still uses `~/.config/macmaid`, and the
+`whitelist` there is read as-is. On first launch the interface language is imported from the legacy
+`preferences.json`; that file is left untouched, and new preferences are written to
+`settings.json` next to it. The operation log path (`~/Library/Logs/MacMaid/operations.jsonl`) is
+also unchanged: existing entries are preserved, and History lists the records written by this
+version. Remove the old `macmaid` command from your shell if you created an alias for it.
+
 Packaged builds are ad-hoc signed rather than notarized. If Gatekeeper blocks the first launch:
 
 1. Open **System Settings → Privacy & Security**.
