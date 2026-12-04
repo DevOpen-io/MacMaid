@@ -252,6 +252,10 @@ static TRANSLATIONS_TR: std::sync::LazyLock<HashMap<&'static str, &'static str>>
             ("Other", "Diğer"),
             ("RSS", "RSS"),
             ("process", "süreç"),
+            (
+                "10-minute window complete",
+                "10 dakikalık pencere tamamlandı",
+            ),
             ("User data", "Kullanıcı verisi"),
             ("Safe cache", "Güvenli önbellek"),
             ("Project Build Artifacts", "Proje Derleme Çıktıları"),

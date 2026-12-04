@@ -98,6 +98,10 @@ pub fn render_memory_view(
         ],
     );
 
+    // The measurement state belongs to the whole tab, not to the groups: with Group by App off
+    // there is no group header to carry it, so the toolbar always shows the remaining time.
+    let measurement = measurement_status(&state.processes, language);
+
     ui.add_space(space::SM);
     card_frame(theme, 10).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -117,7 +121,7 @@ pub fn render_memory_view(
                 trailing_label(
                     ui,
                     RichText::new(format!(
-                        "{} {} · {} {} · {} {}/{}",
+                        "{} {} · {} {} · {} {}/{} · {}",
                         state.processes.len(),
                         if state.processes.len() == 1 {
                             t("process")
@@ -128,7 +132,8 @@ pub fn render_memory_view(
                         human_bytes(total_rss),
                         t("Watching"),
                         ready,
-                        state.processes.len()
+                        state.processes.len(),
+                        measurement
                     ))
                     .strong()
                     .color(accent),
@@ -324,6 +329,27 @@ fn process_status(process: &ProcessInfo, language: Language) -> String {
         format!("{} · +{}", t("Growing"), human_bytes(bytes))
     } else {
         t("Stable").to_string()
+    }
+}
+
+/// Remaining time of the ten-minute window across every visible process. Independent of the
+/// grouping mode, so turning Group by App off cannot hide the countdown.
+fn measurement_status(processes: &[ProcessInfo], language: Language) -> String {
+    let t = |key| translate(key, language);
+    match processes
+        .iter()
+        .filter(|process| !process.is_protected && !process.history_ready)
+        .map(|process| process.growth_remaining_seconds)
+        .max()
+    {
+        Some(remaining) => format!(
+            "{} · {} {}",
+            t("Collecting"),
+            remaining.div_ceil(60),
+            t("min left")
+        ),
+        None if processes.is_empty() => t("Loading...").to_string(),
+        None => t("10-minute window complete").to_string(),
     }
 }
 
