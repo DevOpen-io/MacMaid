@@ -93,7 +93,37 @@ impl Config {
                 return settings;
             }
         }
+        // The legacy CLI stored only the interface language, in the same config directory. Import
+        // it once so an upgrade keeps the user's language instead of silently resetting it. The
+        // legacy file is read and never rewritten, and the whitelist next to it is already shared.
+        if let Some(language) = self.legacy_language() {
+            return AppSettings {
+                language,
+                ..AppSettings::default()
+            };
+        }
         AppSettings::default()
+    }
+
+    /// The language from the legacy `preferences.json`, if it is a regular user-owned file with a
+    /// supported code. A symlink or an unexpected shape is ignored rather than followed.
+    fn legacy_language(&self) -> Option<String> {
+        let path = self.config_dir.join("preferences.json");
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        let uid = unsafe { libc::getuid() };
+        if meta.uid() != uid {
+            return None;
+        }
+        let content = fs::read_to_string(&path).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&content).ok()?;
+        match value.get("language").and_then(|language| language.as_str()) {
+            Some("en") => Some("en".to_string()),
+            Some("tr") => Some("tr".to_string()),
+            _ => None,
+        }
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> io::Result<()> {
@@ -485,3 +515,56 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 use std::os::unix::fs::OpenOptionsExt;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_in(dir: &Path) -> Config {
+        Config {
+            config_dir: dir.to_path_buf(),
+            whitelist_path: dir.join("whitelist"),
+            settings_path: dir.join("settings.json"),
+        }
+    }
+
+    #[test]
+    fn legacy_language_is_imported_when_no_rust_settings_exist() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        fs::write(dir.path().join("preferences.json"), br#"{"language":"tr"}"#)
+            .expect("legacy preferences");
+        let settings = config_in(dir.path()).load_settings();
+        assert_eq!(settings.language, "tr");
+        assert_eq!(settings.theme, default_theme());
+    }
+
+    #[test]
+    fn rust_settings_win_over_the_legacy_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        fs::write(dir.path().join("preferences.json"), br#"{"language":"tr"}"#)
+            .expect("legacy preferences");
+        fs::write(
+            dir.path().join("settings.json"),
+            br#"{"language":"en","theme":"light"}"#,
+        )
+        .expect("rust settings");
+        let settings = config_in(dir.path()).load_settings();
+        assert_eq!(settings.language, "en");
+        assert_eq!(settings.theme, "light");
+    }
+
+    #[test]
+    fn an_unsupported_or_symlinked_legacy_language_is_ignored() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        fs::write(dir.path().join("preferences.json"), br#"{"language":"de"}"#)
+            .expect("legacy preferences");
+        assert_eq!(config_in(dir.path()).load_settings().language, "en");
+
+        let outside = dir.path().join("outside.json");
+        fs::write(&outside, br#"{"language":"tr"}"#).expect("outside file");
+        let link = dir.path().join("preferences.json");
+        fs::remove_file(&link).expect("remove legacy file");
+        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+        assert_eq!(config_in(dir.path()).load_settings().language, "en");
+    }
+}
