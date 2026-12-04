@@ -403,12 +403,17 @@ fn no_symlinked_component(home: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(home) else {
         return false;
     };
+    // Checked for the whole path up front: the walk below stops at the first missing
+    // component, and a `..` after it must not be accepted unseen.
+    if !relative
+        .components()
+        .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return false;
+    }
     let mut current = home.to_path_buf();
     for component in relative.components() {
-        let std::path::Component::Normal(name) = component else {
-            return false;
-        };
-        current.push(name);
+        current.push(component);
         match std::fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => return false,
             Ok(_) => {}
@@ -801,5 +806,40 @@ mod tests {
         );
         assert_eq!(colima_profile_for_instance("colima-"), None);
         assert_eq!(colima_profile_for_instance("other"), None);
+    }
+
+    #[test]
+    fn probe_targets_with_dot_components_are_rejected_even_past_a_missing_component() {
+        let home = tempfile::tempdir().expect("home");
+        let home = std::fs::canonicalize(home.path()).expect("canonical home");
+        std::fs::create_dir_all(home.join("present")).expect("dir");
+
+        // Ordinary targets, existing or not, are accepted.
+        assert!(no_symlinked_component(
+            &home,
+            &home.join("present/docker.sock")
+        ));
+        assert!(no_symlinked_component(
+            &home,
+            &home.join("missing/docker.sock")
+        ));
+        // `Path::components` drops an inner `.`, so it names the same harmless target.
+        assert!(no_symlinked_component(
+            &home,
+            &home.join("missing/./docker.sock")
+        ));
+        // A `..` anywhere is rejected, including after a missing component where the existence
+        // walk would already have stopped.
+        for target in [
+            "missing/../../outside.sock",
+            "missing/deeper/../../../outside.sock",
+            "present/../docker.sock",
+            "../outside.sock",
+        ] {
+            assert!(
+                !no_symlinked_component(&home, &home.join(target)),
+                "accepted {target}"
+            );
+        }
     }
 }
