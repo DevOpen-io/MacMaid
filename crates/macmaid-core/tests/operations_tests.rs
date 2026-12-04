@@ -34,6 +34,14 @@ fn process(is_protected: bool) -> ProcessInfo {
         growth_bytes_per_sec: 0.0,
         start_time: 100,
         uid: Some(unsafe { libc::getuid() }),
+        bundle_path: None,
+        growth_bytes: None,
+        growing: false,
+        history_ready: false,
+        growth_window_seconds: 600,
+        growth_elapsed_seconds: 0,
+        growth_remaining_seconds: 600,
+        memory_history: Vec::new(),
     }
 }
 

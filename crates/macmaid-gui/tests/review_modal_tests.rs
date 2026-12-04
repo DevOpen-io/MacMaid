@@ -705,6 +705,14 @@ fn populated_memory_state() -> MemoryViewState {
                 growth_bytes_per_sec: 0.0,
                 start_time: 100,
                 uid: Some(501),
+                bundle_path: None,
+                growth_bytes: None,
+                growing: false,
+                history_ready: false,
+                growth_window_seconds: 600,
+                growth_elapsed_seconds: 0,
+                growth_remaining_seconds: 600,
+                memory_history: Vec::new(),
             },
             ProcessInfo {
                 pid: 2814,
@@ -716,15 +724,25 @@ fn populated_memory_state() -> MemoryViewState {
                 cpu_percent: 6.5,
                 category: "applications".into(),
                 is_protected: false,
-                growth_bytes_per_sec: 2048.0,
+                growth_bytes_per_sec: 340.0,
                 start_time: 200,
                 uid: Some(501),
+                bundle_path: Some("/Applications/Safari.app".into()),
+                growth_bytes: Some(340 * 1024 * 1024),
+                growing: true,
+                history_ready: true,
+                growth_window_seconds: 600,
+                growth_elapsed_seconds: 600,
+                growth_remaining_seconds: 0,
+                memory_history: (0..12).map(|i| 700_000_000 + i * 30_000_000).collect(),
             },
         ],
         search_query: String::new(),
         group_by_app: true,
         is_refreshing: false,
         has_loaded: true,
+        selected: None,
+        icons: Default::default(),
     }
 }
 
@@ -918,10 +936,16 @@ fn every_gui_translation_key_has_turkish_entry() {
     }
 
     assert!(!keys.is_empty(), "expected extracted GUI translation keys");
-    let identical_terms: HashSet<&'static str> =
-        ["CPU", "PID", "Flutter / Dart", "Homebrew", "App Store"]
-            .into_iter()
-            .collect();
+    let identical_terms: HashSet<&'static str> = [
+        "CPU",
+        "PID",
+        "RSS",
+        "Flutter / Dart",
+        "Homebrew",
+        "App Store",
+    ]
+    .into_iter()
+    .collect();
     let mut missing: Vec<String> = keys
         .into_iter()
         .filter(|key| !identical_terms.contains(key.as_str()))

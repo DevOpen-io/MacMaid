@@ -425,28 +425,74 @@ impl CaptureApp {
                             growth_bytes_per_sec: 0.0,
                             start_time: 1_700_000_000,
                             uid: Some(501),
+                            bundle_path: None,
+                            growth_bytes: None,
+                            growing: false,
+                            history_ready: false,
+                            growth_window_seconds: 600,
+                            growth_elapsed_seconds: 0,
+                            growth_remaining_seconds: 600,
+                            memory_history: Vec::new(),
                         }
                     };
+                let series = |base: u64, step: i64, count: usize| -> Vec<u64> {
+                    (0..count)
+                        .map(|index| (base as i64 + step * index as i64).max(0) as u64)
+                        .collect()
+                };
+                let mut safari = process(812, "Safari", 1_920_000_000, 12.4, "applications", false);
+                safari.bundle_path = Some("/Applications/Safari.app".into());
+                safari.growth_remaining_seconds = 420;
+                safari.memory_history = series(1_700_000_000, 18_000_000, 13);
+                let mut xcode = process(2044, "Xcode", 2_640_000_000, 4.1, "applications", false);
+                xcode.bundle_path = Some("/Applications/Xcode.app".into());
+                xcode.history_ready = true;
+                xcode.growing = true;
+                xcode.growth_bytes = Some(380 * 1024 * 1024);
+                xcode.growth_elapsed_seconds = 600;
+                xcode.growth_remaining_seconds = 0;
+                xcode.memory_history = series(2_100_000_000, 45_000_000, 13);
+                let mut docker = process(
+                    978,
+                    "Docker Desktop",
+                    1_180_000_000,
+                    2.7,
+                    "applications",
+                    false,
+                );
+                docker.bundle_path = Some("/Applications/Docker.app".into());
+                docker.history_ready = true;
+                docker.growth_bytes = Some(0);
+                docker.growth_elapsed_seconds = 600;
+                docker.growth_remaining_seconds = 0;
+                docker.memory_history = series(1_150_000_000, 1_000_000, 13);
+                let mut terminal = process(3110, "Terminal", 96_000_000, 0.3, "system", false);
+                terminal.history_ready = true;
+                terminal.growth_bytes = Some(0);
+                terminal.growth_elapsed_seconds = 600;
+                terminal.growth_remaining_seconds = 0;
+                terminal.memory_history = series(94_000_000, 200_000, 13);
+                let mut icons = macmaid_gui::app_icons::AppIconCache::default();
+                if let Some(pixels) =
+                    macmaid_gui::app_icons::read_bundle_icon("/Applications/Safari.app")
+                {
+                    icons.store("/Applications/Safari.app", Some(pixels));
+                }
                 let mut state = macmaid_gui::views::memory::MemoryViewState {
                     processes: vec![
-                        process(812, "Safari", 1_920_000_000, 12.4, "Browser", false),
-                        process(2044, "Xcode", 2_640_000_000, 4.1, "Developer", false),
-                        process(
-                            978,
-                            "Docker Desktop",
-                            1_180_000_000,
-                            2.7,
-                            "Developer",
-                            false,
-                        ),
-                        process(3110, "Terminal", 96_000_000, 0.3, "Utility", false),
-                        process(148, "WindowServer", 412_000_000, 8.9, "System", true),
-                        process(0, "kernel_task", 780_000_000, 3.2, "System", true),
+                        safari,
+                        xcode,
+                        docker,
+                        terminal,
+                        process(148, "WindowServer", 412_000_000, 8.9, "system", true),
+                        process(0, "kernel_task", 780_000_000, 3.2, "system", true),
                     ],
                     search_query: String::new(),
                     group_by_app: true,
                     is_refreshing: false,
                     has_loaded: true,
+                    selected: Some((812, 1_700_000_000)),
+                    icons,
                 };
                 (
                     NavTab::MemoryManagement,

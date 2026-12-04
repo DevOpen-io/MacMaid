@@ -92,6 +92,10 @@ enum WorkerMessage {
     PurgeScanned(u64, Result<Vec<ProjectArtifact>, String>),
     DeveloperScanned(u64, Result<Vec<DeveloperSection>, String>),
     MemorySampled(Result<Vec<ProcessInfo>, String>),
+    MemoryIconLoaded {
+        bundle_path: String,
+        pixels: Option<BundleIconPixels>,
+    },
     TreemapUpdated {
         generation: u64,
         /// The exact path this walk started in, so its result can never be painted under another
@@ -146,6 +150,8 @@ pub struct MacMaidGuiApp {
     pub project_purge_state: ProjectPurgeViewState,
     pub developer_state: DeveloperStorageViewState,
     pub memory_state: MemoryViewState,
+    /// When the active Memory tab last asked the sampler for a snapshot.
+    memory_last_sample: Option<Instant>,
     pub treemap_state: TreemapViewState,
     pub duplicates_state: DuplicateFinderViewState,
     pub large_files_state: LargeFilesViewState,
@@ -207,6 +213,7 @@ impl MacMaidGuiApp {
             project_purge_state: ProjectPurgeViewState::default(),
             developer_state: DeveloperStorageViewState::default(),
             memory_state: MemoryViewState::default(),
+            memory_last_sample: None,
             treemap_state: TreemapViewState::default(),
             duplicates_state: DuplicateFinderViewState::default(),
             large_files_state: LargeFilesViewState::default(),
@@ -426,6 +433,24 @@ impl MacMaidGuiApp {
                 .map_err(|_| "developer scanner panicked".to_string());
             let _ = tx.send(WorkerMessage::DeveloperScanned(generation, result));
         });
+    }
+
+    /// The ten-minute detector needs a sample every five seconds while the tab is visible. The
+    /// timer is driven by the tab, so no process table is sampled in the background.
+    fn tick_memory_sampling(&mut self, ctx: &egui::Context) {
+        if self.current_tab != NavTab::MemoryManagement {
+            return;
+        }
+        let due = self.memory_last_sample.is_none_or(|last| {
+            last.elapsed() >= Duration::from_secs(macmaid_core::memory::SAMPLE_INTERVAL_SECONDS)
+        });
+        if due && !self.memory_state.is_refreshing {
+            self.memory_last_sample = Some(Instant::now());
+            self.start_memory_refresh(ctx);
+        }
+        ctx.request_repaint_after(Duration::from_secs(
+            macmaid_core::memory::SAMPLE_INTERVAL_SECONDS,
+        ));
     }
 
     fn start_memory_refresh(&mut self, ctx: &egui::Context) {
@@ -929,6 +954,12 @@ impl MacMaidGuiApp {
                     self.memory_state.is_refreshing = false;
                     self.set_error(error);
                 }
+                WorkerMessage::MemoryIconLoaded {
+                    bundle_path,
+                    pixels,
+                } => {
+                    self.memory_state.icons.store(&bundle_path, pixels);
+                }
                 WorkerMessage::TreemapUpdated {
                     generation,
                     path,
@@ -1381,9 +1412,22 @@ impl MacMaidGuiApp {
             MemoryAction::None => {}
             MemoryAction::Refresh => self.start_memory_refresh(ctx),
             MemoryAction::StageTerminate { process, force } => self.open_review(
-                OperationService::default().stage_process(process, force),
+                OperationService::default().stage_process(*process, force),
                 false,
             ),
+            MemoryAction::LoadIcon { bundle_path } => {
+                self.spawn(ctx, move |tx| {
+                    let pixels = std::panic::catch_unwind(|| {
+                        crate::app_icons::read_bundle_icon(&bundle_path)
+                    })
+                    .ok()
+                    .flatten();
+                    let _ = tx.send(WorkerMessage::MemoryIconLoaded {
+                        bundle_path,
+                        pixels,
+                    });
+                });
+            }
         }
     }
 
@@ -1598,6 +1642,7 @@ impl eframe::App for MacMaidGuiApp {
         // its worker published most recently on this tick. A worker therefore never wakes or
         // queues behind the render thread, and a burst of reports collapses to the newest state.
         self.scan_progress.take_visible(self.current_tab);
+        self.tick_memory_sampling(ctx);
         self.theme_mode.apply(ctx);
         self.handle_shortcuts(ctx);
         self.logo.ensure_loaded(ctx);
