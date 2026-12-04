@@ -29,7 +29,8 @@ pub const DOCKER_DF_TIMEOUT: Duration = Duration::from_secs(10);
 /// OrbStack's App Group container. Source: OrbStack FAQ (docs.orbstack.dev/faq), which names
 /// `~/Library/Group Containers/HUAQ24HBR6.dev.orbstack/data` as the data location.
 const ORBSTACK_GROUP_CONTAINER: &str = "Library/Group Containers/HUAQ24HBR6.dev.orbstack/data";
-/// Source: OrbStack documentation (`~/.orbstack/run/docker.sock` is the engine socket).
+/// Inferred from the OrbStack FAQ, whose error example names `unix://.orbstack/run/docker.sock`
+/// relative to the home folder; not verified on an OrbStack install.
 const ORBSTACK_DOCKER_SOCKET: &str = ".orbstack/run/docker.sock";
 /// Source: Docker Desktop Mac FAQ (`Docker.raw` lives in `.../Data/vms/0/data`).
 const DOCKER_DESKTOP_VMS: &str = "Library/Containers/com.docker.docker/Data/vms";
