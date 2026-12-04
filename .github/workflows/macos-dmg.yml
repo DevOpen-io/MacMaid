@@ -19,7 +19,7 @@ concurrency:
 jobs:
   test:
     name: Desktop Verification
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -51,7 +51,7 @@ jobs:
   build-dmg:
     name: Build DMG (arm64)
     needs: test
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       BUILD_ARCH: arm64
     steps:
