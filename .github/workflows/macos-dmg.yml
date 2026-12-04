@@ -84,6 +84,10 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build-dmg
+    # A merge to main verifies the app and builds the DMG, but publishing a release and creating
+    # its immutable tag is an explicit act: dispatch this workflow by hand once the packaged app
+    # has passed its manual smoke test.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
