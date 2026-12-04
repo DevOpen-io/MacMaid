@@ -194,19 +194,8 @@ impl DeveloperStorageCenter {
             });
         }
 
-        // 8. Docker VM
-        let docker_vm = home.join("Library/Containers/com.docker.docker/Data/vms");
-        if docker_vm.exists() {
-            let bytes = size_of(&docker_vm, cancellation);
-            sections.push(DeveloperSection {
-                name: "Docker Desktop VM Data".into(),
-                path: Some(docker_vm.to_string_lossy().to_string()),
-                bytes,
-                description: "Virtual disk containing Docker containers and local images".into(),
-                cleanable: false,
-                action_type: "info".into(),
-            });
-        }
+        // 8. Container runtime VMs (Docker Desktop, OrbStack, Colima, Lima) are reported by
+        // `crate::container_runtimes`, which is read-only and never part of a cleanable section.
 
         // 9. Android Virtual Devices (AVD)
         let avd_dir = home.join(".android/avd");
