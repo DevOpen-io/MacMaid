@@ -87,20 +87,28 @@ jobs:
           mkdir -p artifacts
           cp "$DMG" "$DMG.sha256" artifacts/
 
-      # Validate the cask this DMG would publish before any release or tag exists, so a broken
-      # cask template is caught on main rather than after the immutable release.
-      - name: Validate Homebrew Cask Template
+      # Validate the complete tap this release would push before any release or tag exists: the
+      # live tap, with this DMG's generated cask and without the retired formula. Homebrew rejects
+      # a whole tap when any file in it fails to load, so checking the cask alone is not enough.
+      # The release job needs this job, so a tap that would fail is caught before the immutable
+      # tag; the tap job validates again after the release in case the tap changed meanwhile.
+      - name: Validate Homebrew tap as it would be pushed
+        env:
+          TAP_REPOSITORY: DevOpen-io/homebrew-tap
         run: |
           chmod +x scripts/generate-homebrew-cask.sh scripts/validate-homebrew-tap.sh
           brew update --quiet
           brew --version
           VERSION=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
-          DMG_SHA=$(cat "build/macos-app/MacMaid-$VERSION-$BUILD_ARCH.dmg.sha256")
-          mkdir -p "$RUNNER_TEMP/cask-template/Casks"
+          DMG_SHA=$(tr -d '[:space:]' < "build/macos-app/MacMaid-$VERSION-$BUILD_ARCH.dmg.sha256")
+          PREVIEW="$RUNNER_TEMP/tap-preview"
+          git clone --depth 1 "https://github.com/${TAP_REPOSITORY}.git" "$PREVIEW"
+          mkdir -p "$PREVIEW/Casks"
           ./scripts/generate-homebrew-cask.sh "$VERSION" "$DMG_SHA" "$GITHUB_REPOSITORY" \
-            > "$RUNNER_TEMP/cask-template/Casks/macmaid.rb"
-          cat "$RUNNER_TEMP/cask-template/Casks/macmaid.rb"
-          ./scripts/validate-homebrew-tap.sh "$RUNNER_TEMP/cask-template"
+            > "$PREVIEW/Casks/macmaid.rb"
+          rm -f "$PREVIEW/Formula/macmaid.rb"
+          cat "$PREVIEW/Casks/macmaid.rb"
+          ./scripts/validate-homebrew-tap.sh "$PREVIEW"
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
@@ -111,6 +119,8 @@ jobs:
 
   release:
     name: Publish GitHub Release
+    # build-dmg validates the full tap preview, so no tag is created for a release whose cask
+    # would break the tap.
     needs: build-dmg
     # A merge to main verifies the app and builds the DMG, but publishing a release and creating
     # its immutable tag is an explicit act: dispatch this workflow by hand once the packaged app

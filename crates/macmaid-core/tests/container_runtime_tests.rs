@@ -645,3 +645,82 @@ fn discovery_and_probes_never_go_through_a_symlinked_ancestor() {
         "a socket behind a link was queried"
     );
 }
+
+#[test]
+fn dot_and_dot_dot_profile_names_never_widen_the_scan() {
+    let (_dir, home) = fixture_home();
+    colima_profile(&home, "default", "colima", 4096);
+    // Leftover Lima instances whose derived profile names would be `..` and `.`.
+    fs::create_dir_all(home.join(".colima/_lima/colima-..")).expect("dotdot instance");
+    fs::create_dir_all(home.join(".colima/_lima/colima-.")).expect("dot instance");
+    // Data elsewhere in home that a profile resolving to `~/.colima/..` would sweep up.
+    write(&home.join("Documents/large.bin"), 1 << 20);
+
+    let runtimes = detect(&home, &FakeProbe::default());
+    let profiles: Vec<_> = runtimes
+        .iter()
+        .map(|runtime| runtime.profile.as_deref())
+        .collect();
+    assert_eq!(profiles, vec![Some("default")]);
+    for runtime in &runtimes {
+        for path in &runtime.data_paths {
+            assert!(
+                path.components().all(|component| matches!(
+                    component,
+                    std::path::Component::Normal(_) | std::path::Component::RootDir
+                )),
+                "non-normal component in {path:?}"
+            );
+        }
+        assert!(
+            runtime.disk_bytes < 1 << 20,
+            "home data was counted: {}",
+            runtime.disk_bytes
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_data_root_is_kept_and_marked_incomplete() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, home) = fixture_home();
+    colima_profile(&home, "default", "colima", 4096);
+    let lima_home = home.join(".colima/_lima");
+    fs::set_permissions(&lima_home, fs::Permissions::from_mode(0o000)).expect("lock");
+
+    let locked = detect(&home, &FakeProbe::default());
+    fs::set_permissions(&lima_home, fs::Permissions::from_mode(0o755)).expect("unlock");
+
+    assert_eq!(locked.len(), 1);
+    assert!(
+        locked[0].data_paths.contains(&lima_home.join("colima")),
+        "an unreadable root was silently dropped: {:?}",
+        locked[0].data_paths
+    );
+    assert!(!locked[0].disk_complete);
+
+    let readable = detect(&home, &FakeProbe::default());
+    assert!(readable[0].disk_complete);
+}
+
+#[test]
+fn the_system_probe_only_reports_single_existing_processes_as_alive() {
+    let probe = SystemProbe::with_docker_cli(None);
+
+    // 0 and negative values address process groups or every process; never a single pid.
+    for pid in [0, -1, -2, i32::MIN] {
+        assert!(!probe.process_alive(pid), "pid {pid} reported alive");
+    }
+
+    assert!(probe.process_alive(std::process::id() as i32));
+    // launchd is owned by root: `kill(1, 0)` fails with EPERM, which still means alive.
+    assert!(probe.process_alive(1));
+
+    let mut child = std::process::Command::new("/usr/bin/true")
+        .spawn()
+        .expect("spawn");
+    let pid = child.id() as i32;
+    child.wait().expect("reap");
+    assert!(!probe.process_alive(pid), "a reaped pid reported alive");
+}

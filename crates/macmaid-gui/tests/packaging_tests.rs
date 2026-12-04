@@ -94,10 +94,36 @@ fn tap_is_validated_before_it_is_pushed() {
     assert!(generate < validate, "the generated cask must be validated");
     assert!(validate < push, "the tap must be validated before the push");
 
-    // The template is also validated before a release or tag exists.
+    // The full tap, as it would be pushed, is validated before a release or tag exists.
     let build_job = &workflow[position(&workflow, "build-dmg:", "build job")
         ..position(&workflow, "  release:", "release job")];
-    assert!(build_job.contains("./scripts/validate-homebrew-tap.sh"));
+    let clone = position(
+        build_job,
+        "git clone --depth 1 \"https://github.com/${TAP_REPOSITORY}.git\" \"$PREVIEW\"",
+        "build job",
+    );
+    let generate = position(
+        build_job,
+        "./scripts/generate-homebrew-cask.sh",
+        "build job",
+    );
+    let retire = position(
+        build_job,
+        "rm -f \"$PREVIEW/Formula/macmaid.rb\"",
+        "build job",
+    );
+    let validate = position(
+        build_job,
+        "./scripts/validate-homebrew-tap.sh \"$PREVIEW\"",
+        "build job",
+    );
+    assert!(clone < generate && generate < retire && retire < validate);
+    let release_job = &workflow[position(&workflow, "  release:", "release job")
+        ..position(&workflow, "update-homebrew-tap:", "tap job")];
+    assert!(
+        release_job.contains("needs: build-dmg"),
+        "the release and its tag must wait for the tap preview validation"
+    );
 
     let validator =
         fs::read_to_string(root().join("scripts/validate-homebrew-tap.sh")).expect("validator");

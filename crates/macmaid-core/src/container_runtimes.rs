@@ -180,10 +180,15 @@ impl RuntimeProbe for SystemProbe {
     }
 
     fn process_alive(&self, pid: i32) -> bool {
+        // `kill` treats 0 as "my process group" and negative values as process groups or "every
+        // process", so only a single positive pid may reach it.
         if pid <= 0 {
             return false;
         }
-        // Signal 0 only checks for existence and permission; it delivers nothing.
+        // SAFETY: `kill` takes two integers and touches no Rust memory. Signal 0 performs only
+        // the existence and permission check and delivers nothing, so no process is affected,
+        // and the guard above limits the target to exactly one pid. EPERM means the process
+        // exists but belongs to another user, which still counts as alive.
         let result = unsafe { libc::kill(pid, 0) };
         result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
@@ -255,7 +260,7 @@ impl ContainerRuntimeInventory {
         // Discovery only lists and returns paths whose every component below `home` is a real
         // directory. This boundary re-checks that before anything is measured or probed, so a
         // symlinked ancestor can neither widen the walk nor point a probe at another process.
-        let inside_home = |path: &Path| no_symlink_below(home, path);
+        let inside_home = |path: &Path| measurable_root(home, path);
         let probe_target_inside_home = |path: &Path| no_symlinked_component(home, path);
         for layout in &mut layouts {
             layout.data_paths.retain(|path| inside_home(path));
@@ -344,17 +349,50 @@ struct RuntimeLayout {
 /// Whether every component of `path` below `home`, including `path` itself, is a real
 /// directory rather than a symlink. A path outside `home` is rejected.
 fn no_symlink_below(home: &Path, path: &Path) -> bool {
+    check_below(home, path) == RootCheck::Real
+}
+
+/// What a candidate data root below `home` turned out to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootCheck {
+    /// Every component below `home` is a real directory.
+    Real,
+    /// Missing, a symlink, not a directory, outside `home`, or spelled with `.`/`..`.
+    Rejected,
+    /// A component's metadata could not be read; the root may hold data that cannot be measured.
+    Unreadable,
+}
+
+fn check_below(home: &Path, path: &Path) -> RootCheck {
     let Ok(relative) = path.strip_prefix(home) else {
-        return false;
+        return RootCheck::Rejected;
     };
     let mut current = home.to_path_buf();
     for component in relative.components() {
-        current.push(component);
-        if !real_dir(&current) {
-            return false;
+        // `.` and `..` could resolve to `home` itself or above it.
+        let std::path::Component::Normal(name) = component else {
+            return RootCheck::Rejected;
+        };
+        current.push(name);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return RootCheck::Rejected,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return RootCheck::Rejected
+            }
+            Err(_) => return RootCheck::Unreadable,
         }
     }
-    true
+    RootCheck::Real
+}
+
+/// A data root kept for measurement: a real directory, or one whose metadata could not be read
+/// so that `measure` reports the runtime as incomplete instead of silently dropping it.
+fn measurable_root(home: &Path, path: &Path) -> bool {
+    matches!(
+        check_below(home, path),
+        RootCheck::Real | RootCheck::Unreadable
+    )
 }
 
 /// Whether `path` lies below `home` with no existing component below `home` being a symlink.
@@ -367,7 +405,10 @@ fn no_symlinked_component(home: &Path, path: &Path) -> bool {
     };
     let mut current = home.to_path_buf();
     for component in relative.components() {
-        current.push(component);
+        let std::path::Component::Normal(name) = component else {
+            return false;
+        };
+        current.push(name);
         match std::fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => return false,
             Ok(_) => {}
@@ -383,11 +424,12 @@ fn real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
 }
 
-/// The paths that are real directories reached without a symlinked component below `home`.
+/// The candidate data roots worth measuring: real directories reached without a symlinked
+/// component below `home`, plus roots whose metadata could not be read (measured as incomplete).
 fn real_dirs(home: &Path, paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     paths
         .into_iter()
-        .filter(|path| no_symlink_below(home, path))
+        .filter(|path| measurable_root(home, path))
         .collect()
 }
 
@@ -515,8 +557,14 @@ fn colima_profile_for_instance(instance: &str) -> Option<String> {
     }
     instance
         .strip_prefix("colima-")
-        .filter(|profile| !profile.is_empty())
+        .filter(|profile| is_plain_name(profile))
         .map(str::to_string)
+}
+
+/// A single ordinary path component: not empty, `.`, `..`, and without a separator, so joining it
+/// can never climb to `home` or above.
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/')
 }
 
 /// Plain Lima instances in `~/.lima/<instance>`, each recognised by its `lima.yaml`. Additional
