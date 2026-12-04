@@ -121,7 +121,7 @@ pub fn render_memory_view(
                 trailing_label(
                     ui,
                     RichText::new(format!(
-                        "{} {} · {} {} · {} {}/{} · {}",
+                        "{} {} · {} {} · {} {}/{}",
                         state.processes.len(),
                         if state.processes.len() == 1 {
                             t("process")
@@ -132,14 +132,22 @@ pub fn render_memory_view(
                         human_bytes(total_rss),
                         t("Watching"),
                         ready,
-                        state.processes.len(),
-                        measurement
+                        state.processes.len()
                     ))
                     .strong()
                     .color(accent),
                 );
             });
         });
+        ui.add_space(space::XS);
+        ui.add(
+            egui::Label::new(
+                RichText::new(&measurement)
+                    .size(text::META)
+                    .color(theme.text_secondary()),
+            )
+            .truncate(),
+        );
     });
 
     // A selected process keeps its identity across refreshes; a recycled PID is not the process
@@ -390,20 +398,22 @@ fn process_table(
         .striped(true)
         .resizable(true)
         .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-        .column(Column::initial(230.0).at_least(140.0))
-        .column(Column::exact(80.0))
-        .column(Column::exact(56.0))
-        .column(Column::exact(96.0))
-        .column(Column::remainder())
-        .header(24.0, |mut header| {
-            for label in [t("Name"), t("RSS"), t("CPU"), t("History"), t("Action")] {
-                header.col(|ui| {
-                    ui.add(egui::Label::new(RichText::new(label).strong().size(11.0)).truncate());
-                });
-            }
+        .column(Column::initial(180.0).at_least(110.0))
+        .column(Column::initial(140.0).at_least(100.0))
+        .column(Column::exact(64.0))
+        .column(Column::exact(44.0))
+        .column(Column::exact(72.0))
+        .column(Column::remainder().at_least(130.0))
+        .header(26.0, |mut header| {
+            header.col(|ui| header_label(ui, theme, t("Name")));
+            header.col(|ui| header_label(ui, theme, t("Status")));
+            header.col(|ui| header_label_right(ui, theme, t("RSS")));
+            header.col(|ui| header_label_right(ui, theme, t("CPU")));
+            header.col(|ui| header_label(ui, theme, t("History")));
+            header.col(|ui| header_label(ui, theme, t("Action")));
         })
         .body(|body| {
-            body.rows(44.0, processes.len(), |mut row| {
+            body.rows(50.0, processes.len(), |mut row| {
                 let process = processes[row.index()];
                 let is_selected = selected
                     .is_some_and(|(pid, start)| pid == process.pid && start == process.start_time);
@@ -411,6 +421,9 @@ fn process_table(
                     ui.horizontal(|ui| {
                         row_icon(ui, theme, icons, process.bundle_path.as_deref());
                         ui.vertical(|ui| {
+                            // Align the name with the sub-line; a selectable label otherwise
+                            // starts four points inside the cell.
+                            ui.spacing_mut().button_padding.x = 0.0;
                             if ui
                                 .selectable_label(
                                     is_selected,
@@ -433,20 +446,13 @@ fn process_table(
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(format!(
-                                        "{} {} · {} · {}",
+                                        "{} {} · {}",
                                         t("PID"),
                                         process.pid,
-                                        parent,
-                                        process_status(process, language)
+                                        parent
                                     ))
                                     .size(10.0)
-                                    .color(
-                                        if process.growing {
-                                            theme.warning()
-                                        } else {
-                                            theme.text_secondary()
-                                        },
-                                    ),
+                                    .color(theme.text_secondary()),
                                 )
                                 .truncate(),
                             );
@@ -454,7 +460,21 @@ fn process_table(
                     });
                 });
                 row.col(|ui| {
-                    ui.label(
+                    let status = process_status(process, language);
+                    let color = if process.is_protected || process.growing {
+                        theme.warning()
+                    } else if process.history_ready {
+                        theme.success()
+                    } else {
+                        theme.text_secondary()
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(status).size(10.5).color(color)).truncate(),
+                    );
+                });
+                row.col(|ui| {
+                    right_label(
+                        ui,
                         RichText::new(human_bytes(process.rss_bytes))
                             .color(accent)
                             .strong()
@@ -462,16 +482,20 @@ fn process_table(
                     );
                 });
                 row.col(|ui| {
-                    ui.label(format!("{:.1}%", process.cpu_percent));
+                    right_label(
+                        ui,
+                        RichText::new(format!("{:.1}%", process.cpu_percent)).size(11.0),
+                    );
                 });
                 row.col(|ui| {
-                    sparkline(
-                        ui,
+                    let cell = ui.available_rect_before_wrap();
+                    let rect = egui::Rect::from_center_size(cell.center(), egui::vec2(76.0, 26.0));
+                    paint_sparkline(
+                        ui.painter(),
                         theme,
                         &process.memory_history,
                         process.growing,
-                        80.0,
-                        24.0,
+                        rect,
                     );
                 });
                 row.col(|ui| {
@@ -508,6 +532,30 @@ fn process_table(
                 });
             });
         });
+}
+
+fn header_label(ui: &mut egui::Ui, theme: &ThemeMode, label: &str) {
+    ui.add(
+        egui::Label::new(
+            RichText::new(label)
+                .strong()
+                .size(11.0)
+                .color(theme.text_secondary()),
+        )
+        .truncate(),
+    );
+}
+
+fn header_label_right(ui: &mut egui::Ui, theme: &ThemeMode, label: &str) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        header_label(ui, theme, label);
+    });
+}
+
+fn right_label(ui: &mut egui::Ui, text: RichText) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.add(egui::Label::new(text).halign(egui::Align::RIGHT));
+    });
 }
 
 fn detail_panel(
@@ -738,22 +786,16 @@ fn row_icon(
     );
 }
 
-/// Resident-memory history as a line graph. Missing or single-point history draws the empty
-/// surface only, so "collecting" never pretends to have a trend.
-fn sparkline(
-    ui: &mut egui::Ui,
+/// Resident-memory history as a line graph inside an exact rectangle. The caller owns the
+/// rectangle, so a table cell can centre it and the detail panel can size it.
+fn paint_sparkline(
+    painter: &egui::Painter,
     theme: &ThemeMode,
     points: &[u64],
     growing: bool,
-    width: f32,
-    height: f32,
+    rect: egui::Rect,
 ) {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(width.max(32.0), height.max(16.0)),
-        Sense::hover(),
-    );
-    ui.painter()
-        .rect_filled(rect, theme.corner_radius_sm(), theme.subtle_surface());
+    painter.rect_filled(rect, theme.corner_radius_sm(), theme.subtle_surface());
     if points.len() < 2 {
         return;
     }
@@ -772,7 +814,7 @@ fn sparkline(
             )
         })
         .collect();
-    ui.painter().add(egui::Shape::line(
+    painter.add(egui::Shape::line(
         line,
         egui::Stroke::new(
             1.4_f32,
@@ -783,6 +825,22 @@ fn sparkline(
             },
         ),
     ));
+}
+
+/// Allocating wrapper for the detail panel.
+fn sparkline(
+    ui: &mut egui::Ui,
+    theme: &ThemeMode,
+    points: &[u64],
+    growing: bool,
+    width: f32,
+    height: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(width.max(32.0), height.max(16.0)),
+        Sense::hover(),
+    );
+    paint_sparkline(ui.painter(), theme, points, growing, rect);
 }
 
 fn local_category(category: &str, language: Language) -> &'static str {

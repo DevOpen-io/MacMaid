@@ -499,6 +499,11 @@ impl CaptureApp {
                     icons,
                     requested_icons: Default::default(),
                 };
+                if std::env::var("MACMAID_CAPTURE_MEMORY_UNGROUPED").is_ok_and(|value| value == "1")
+                {
+                    state.group_by_app = false;
+                    state.selected = None;
+                }
                 (
                     NavTab::MemoryManagement,
                     Box::new(move |ui: &mut egui::Ui| {
