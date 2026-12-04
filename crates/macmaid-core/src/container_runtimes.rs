@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use crate::cancellation::CancellationToken;
 use crate::safety::dirs_home;
-use crate::system::{allocated_or_len, run_command, which, CommandResult};
+use crate::system::{run_command, which, CommandResult};
 
 /// How long a single `docker system df` call may run before it is abandoned.
 pub const DOCKER_DF_TIMEOUT: Duration = Duration::from_secs(10);
@@ -123,6 +123,8 @@ pub struct ContainerRuntime {
     pub data_paths: Vec<PathBuf>,
     /// Allocated bytes on the host, each file counted once across every runtime.
     pub disk_bytes: u64,
+    /// `false` when part of the data could not be read, so `disk_bytes` is a lower bound.
+    pub disk_complete: bool,
     pub state: RuntimeState,
     pub docker_socket: Option<PathBuf>,
     pub docker_usage: DockerUsage,
@@ -250,11 +252,21 @@ impl ContainerRuntimeInventory {
         layouts.extend(colima_layouts(home));
         layouts.extend(lima_layouts(home));
 
+        // A data root reached through a symlinked ancestor would let the walk leave the
+        // runtime's own folders, so it is dropped before anything below it is measured.
+        for layout in &mut layouts {
+            layout
+                .data_paths
+                .retain(|path| no_symlink_below(home, path));
+        }
+        layouts.retain(|layout| !layout.data_paths.is_empty());
+
         let mut counted = HashSet::new();
         let mut runtimes = Vec::with_capacity(layouts.len());
         for layout in layouts {
             check_cancelled(cancellation)?;
-            let disk_bytes = measure(&layout.data_paths, &mut counted, cancellation);
+            let (disk_bytes, disk_complete) =
+                measure(&layout.data_paths, &mut counted, cancellation);
             check_cancelled(cancellation)?;
 
             let socket_up = layout
@@ -294,6 +306,7 @@ impl ContainerRuntimeInventory {
                 profile: layout.profile,
                 data_paths: layout.data_paths,
                 disk_bytes,
+                disk_complete,
                 state,
                 docker_socket: layout.docker_socket,
                 docker_usage,
@@ -317,6 +330,22 @@ struct RuntimeLayout {
     data_paths: Vec<PathBuf>,
     docker_socket: Option<PathBuf>,
     pid_file: Option<PathBuf>,
+}
+
+/// Whether every component of `path` below `home`, including `path` itself, is a real
+/// directory rather than a symlink. A path outside `home` is rejected.
+fn no_symlink_below(home: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(home) else {
+        return false;
+    };
+    let mut current = home.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        if !real_dir(&current) {
+            return false;
+        }
+    }
+    true
 }
 
 /// A directory that exists and is not itself a symlink.
@@ -448,25 +477,34 @@ fn colima_profile_for_instance(instance: &str) -> Option<String> {
 
 /// Plain Lima instances in `~/.lima/<instance>`, each recognised by its `lima.yaml`. Additional
 /// disks in `~/.lima/_disks/<disk>` are attributed to the instance their `in_use_by` link names.
+/// Lima removes that link when an instance stops while the disk keeps its data, so disks with
+/// no current owner are reported together as one entry without a profile instead of vanishing.
 fn lima_layouts(home: &Path) -> Vec<RuntimeLayout> {
     let lima_home = home.join(".lima");
     if !real_dir(&lima_home) {
         return Vec::new();
     }
-    let disks_dir = lima_home.join("_disks");
-    let disks: Vec<(String, PathBuf)> = instance_names(&disks_dir)
-        .into_iter()
-        .filter_map(|disk| {
-            let disk_dir = disks_dir.join(&disk);
-            let owner = std::fs::read_link(disk_dir.join("in_use_by")).ok()?;
-            let owner = owner.file_name()?.to_str()?.to_string();
-            Some((owner, disk_dir))
-        })
-        .collect();
-
-    instance_names(&lima_home)
+    let instances: BTreeSet<String> = instance_names(&lima_home)
         .into_iter()
         .filter(|name| real_file(&lima_home.join(name).join("lima.yaml")))
+        .collect();
+    let disks_dir = lima_home.join("_disks");
+    let mut disks: Vec<(String, PathBuf)> = Vec::new();
+    let mut unattached: Vec<PathBuf> = Vec::new();
+    for disk in instance_names(&disks_dir) {
+        let disk_dir = disks_dir.join(&disk);
+        let owner = std::fs::read_link(disk_dir.join("in_use_by"))
+            .ok()
+            .and_then(|link| link.file_name()?.to_str().map(str::to_string))
+            .filter(|owner| instances.contains(owner));
+        match owner {
+            Some(owner) => disks.push((owner, disk_dir)),
+            None => unattached.push(disk_dir),
+        }
+    }
+
+    let mut layouts: Vec<RuntimeLayout> = instances
+        .into_iter()
         .map(|instance| {
             let instance_dir = lima_home.join(&instance);
             let mut paths = vec![instance_dir.clone()];
@@ -484,41 +522,59 @@ fn lima_layouts(home: &Path) -> Vec<RuntimeLayout> {
                 profile: Some(instance),
             }
         })
-        .collect()
+        .collect();
+    let unattached = real_dirs(unattached);
+    if !unattached.is_empty() {
+        layouts.push(RuntimeLayout {
+            kind: RuntimeKind::Lima,
+            profile: None,
+            data_paths: unattached,
+            docker_socket: None,
+            pid_file: None,
+        });
+    }
+    layouts
 }
 
 /// Allocated bytes below `roots`, without following symlinks and skipping any file already in
 /// `counted`, so nested roots and hard links shared between runtimes are counted once.
+///
+/// Returns the readable total and whether every entry could be read; an unreadable directory or
+/// file makes the total a lower bound rather than silently presenting it as complete.
+/// Only allocated blocks count: a fully sparse disk image occupies nothing on the host.
 fn measure(
     roots: &[PathBuf],
     counted: &mut HashSet<(u64, u64)>,
     cancellation: Option<&CancellationToken>,
-) -> u64 {
+) -> (u64, bool) {
     let mut total = 0u64;
+    let mut complete = true;
     for root in roots {
         if !real_dir(root) {
+            complete = false;
             continue;
         }
-        for entry in walkdir::WalkDir::new(root)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
+        for entry in walkdir::WalkDir::new(root).follow_links(false) {
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                return total;
+                return (total, false);
             }
+            let Ok(entry) = entry else {
+                complete = false;
+                continue;
+            };
             let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                complete = false;
                 continue;
             };
             if !meta.file_type().is_file() {
                 continue;
             }
             if counted.insert((meta.dev(), meta.ino())) {
-                total = total.saturating_add(allocated_or_len(&meta));
+                total = total.saturating_add(meta.blocks().saturating_mul(512));
             }
         }
     }
-    total
+    (total, complete)
 }
 
 /// Parse `docker system df --format json`.

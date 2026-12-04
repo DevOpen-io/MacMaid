@@ -7,7 +7,7 @@ use crate::views::widgets::{
     safety_assurance_strip, scan_progress_indicator, segmented_bar,
 };
 use eframe::egui::{self, RichText};
-use macmaid_core::container_runtimes::{ContainerRuntime, DockerUsage, RuntimeState};
+use macmaid_core::container_runtimes::{ContainerRuntime, DockerUsage, RuntimeKind, RuntimeState};
 use macmaid_core::developer::DeveloperSection;
 use macmaid_core::i18n::{translate, Language};
 use macmaid_core::system::human_bytes;
@@ -240,12 +240,15 @@ fn render_container_runtimes(
                         state_color,
                         state_label,
                     );
-                    badge_pill(
-                        ui,
-                        accent.gamma_multiply(0.16),
-                        accent,
-                        &human_bytes(runtime.disk_bytes),
-                    );
+                    let size = runtime_size_text(runtime);
+                    let size_badge = ui
+                        .scope(|ui| badge_pill(ui, accent.gamma_multiply(0.16), accent, &size))
+                        .response;
+                    if !runtime.disk_complete {
+                        size_badge.on_hover_text(t(
+                            "Some runtime files could not be read; the size shown is a lower bound.",
+                        ));
+                    }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         icon_badge(
                             ui,
@@ -289,12 +292,26 @@ fn render_container_runtimes(
     }
 }
 
-/// Product name, plus the Colima profile or Lima instance when there is one.
+/// Product name, plus the Colima profile or Lima instance when there is one. Lima disks that no
+/// instance currently claims are reported without a profile and named as such.
 pub fn runtime_title(runtime: &ContainerRuntime, language: Language) -> String {
     let name = translate(runtime.kind.display_name(), language);
-    match &runtime.profile {
-        Some(profile) => format!("{name} · {} {profile}", translate("Profile", language)),
-        None => name.to_string(),
+    match (&runtime.profile, runtime.kind) {
+        (Some(profile), _) => format!("{name} · {} {profile}", translate("Profile", language)),
+        (None, RuntimeKind::Lima) => {
+            format!("{name} · {}", translate("Unattached disks", language))
+        }
+        (None, _) => name.to_string(),
+    }
+}
+
+/// Host disk usage; an incomplete measurement is shown as a lower bound.
+pub fn runtime_size_text(runtime: &ContainerRuntime) -> String {
+    let size = human_bytes(runtime.disk_bytes);
+    if runtime.disk_complete {
+        size
+    } else {
+        format!("≥ {size}")
     }
 }
 

@@ -341,6 +341,11 @@ static TRANSLATIONS_TR: std::sync::LazyLock<HashMap<&'static str, &'static str>>
             ("Installer files", "Yükleyici dosyaları"),
             ("Diagnostic Reports", "Tanılama Raporları"),
             ("Information only", "Yalnızca bilgi"),
+            ("Unattached disks", "Bağlı olmayan diskler"),
+            (
+                "Some runtime files could not be read; the size shown is a lower bound.",
+                "Bazı çalışma ortamı dosyaları okunamadı; gösterilen boyut alt sınırdır.",
+            ),
             // Container runtimes (Developer Storage, information only)
             ("Container Runtimes", "Konteyner Çalışma Ortamları"),
             (
@@ -927,6 +932,8 @@ mod tests {
             "Docker engine is not running; showing disk usage only.",
             "Docker CLI not found; showing disk usage only.",
             "Docker did not return readable usage; showing disk usage only.",
+            "Unattached disks",
+            "Some runtime files could not be read; the size shown is a lower bound.",
         ]);
         for key in keys {
             assert_ne!(

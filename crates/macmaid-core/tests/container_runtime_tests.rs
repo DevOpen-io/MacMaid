@@ -499,3 +499,91 @@ fn the_system_probe_targets_the_runtime_socket_explicitly() {
         DockerQuery::CliMissing
     );
 }
+
+#[test]
+fn a_data_root_below_a_symlinked_ancestor_is_not_measured() {
+    let (_dir, home) = fixture_home();
+    let (_outside_dir, outside) = fixture_home();
+    write(&home.join(".colima/default/colima.yaml"), 512);
+    write(&outside.join("colima/disk"), 1 << 20);
+    write(&outside.join("_disks/colima/datadisk"), 1 << 20);
+    symlink(&outside, home.join(".colima/_lima")).expect("link");
+
+    let runtimes = detect(&home, &FakeProbe::default());
+    assert_eq!(runtimes.len(), 1);
+    let colima = &runtimes[0];
+    assert_eq!(colima.data_paths, vec![home.join(".colima/default")]);
+    assert!(
+        colima.disk_bytes < 1 << 20,
+        "files reached through a symlinked ancestor were counted: {}",
+        colima.disk_bytes
+    );
+}
+
+#[test]
+fn lima_disks_without_an_owner_stay_in_the_inventory() {
+    let (_dir, home) = fixture_home();
+    write(&home.join(".lima/dev/lima.yaml"), 256);
+    write(&home.join(".lima/dev/disk"), 8192);
+    // Lima removes `in_use_by` when the instance stops; the disk keeps its data.
+    write(&home.join(".lima/_disks/extra/datadisk"), 1 << 20);
+
+    let runtimes = detect(&home, &FakeProbe::default());
+    assert_eq!(runtimes.len(), 2);
+    let dev = &runtimes[0];
+    assert_eq!(dev.profile.as_deref(), Some("dev"));
+    assert_eq!(dev.data_paths, vec![home.join(".lima/dev")]);
+    let unattached = &runtimes[1];
+    assert_eq!(unattached.kind, RuntimeKind::Lima);
+    assert_eq!(unattached.profile, None);
+    assert_eq!(unattached.data_paths, vec![home.join(".lima/_disks/extra")]);
+    assert_eq!(unattached.docker_socket, None);
+    assert!(unattached.disk_bytes >= 1 << 20);
+}
+
+#[test]
+fn a_sparse_disk_image_counts_only_its_allocated_blocks() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (_dir, home) = fixture_home();
+    let image = home.join("Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw");
+    fs::create_dir_all(image.parent().expect("parent")).expect("dir");
+    let logical = 64u64 << 30;
+    fs::File::create(&image)
+        .and_then(|file| file.set_len(logical))
+        .expect("sparse image");
+    let allocated = fs::metadata(&image).expect("meta").blocks() * 512;
+    assert!(
+        allocated < logical,
+        "fixture file system did not create a sparse file"
+    );
+
+    let runtimes = detect(&home, &FakeProbe::default());
+    assert_eq!(runtimes.len(), 1);
+    assert_eq!(runtimes[0].disk_bytes, allocated);
+    assert!(runtimes[0].disk_complete);
+}
+
+#[test]
+fn an_unreadable_directory_marks_the_size_as_incomplete() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, home) = fixture_home();
+    colima_profile(&home, "default", "colima", 4096);
+    let locked = home.join(".colima/_lima/colima/locked");
+    write(&locked.join("hidden"), 4096);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock");
+
+    let runtimes = detect(&home, &FakeProbe::default());
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock");
+
+    assert_eq!(runtimes.len(), 1);
+    assert!(!runtimes[0].disk_complete);
+    assert!(
+        runtimes[0].disk_bytes > 0,
+        "readable data is still reported"
+    );
+
+    let readable = detect(&home, &FakeProbe::default());
+    assert!(readable[0].disk_complete);
+}

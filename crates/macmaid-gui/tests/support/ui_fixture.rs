@@ -460,6 +460,7 @@ pub fn container_runtimes() -> Vec<ContainerRuntime> {
                 "~/Library/Group Containers/HUAQ24HBR6.dev.orbstack/data",
             )],
             disk_bytes: 9_663_676_416,
+            disk_complete: true,
             state: RuntimeState::Running,
             docker_socket: Some(PathBuf::from("~/.orbstack/run/docker.sock")),
             docker_usage: DockerUsage::Available(vec![
@@ -474,6 +475,7 @@ pub fn container_runtimes() -> Vec<ContainerRuntime> {
             profile: Some("default".into()),
             data_paths: vec![PathBuf::from("~/.colima/_lima/colima")],
             disk_bytes: 5_583_457_484,
+            disk_complete: true,
             state: RuntimeState::Stopped,
             docker_socket: Some(PathBuf::from("~/.colima/default/docker.sock")),
             docker_usage: DockerUsage::NotRunning,

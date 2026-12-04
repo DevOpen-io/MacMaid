@@ -14,12 +14,19 @@ VERSION=$1
 DMG_SHA256=$2
 REPOSITORY=$3
 
-printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' ||
-  fail "Version must be MAJOR.MINOR.PATCH: $VERSION"
-printf '%s\n' "$DMG_SHA256" | grep -Eq '^[0-9a-f]{64}$' ||
-  fail "DMG SHA-256 must be 64 lowercase hex characters."
-printf '%s\n' "$REPOSITORY" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' ||
-  fail "Repository must be owner/name: $REPOSITORY"
+# grep matches line by line, so a value with an embedded newline could pass on its first line and
+# inject the rest into the cask; reject any newline before the pattern check.
+require_match() {
+  case $1 in
+    *'
+'*) fail "$3" ;;
+  esac
+  printf '%s\n' "$1" | grep -Eq "$2" || fail "$3"
+}
+
+require_match "$VERSION" '^[0-9]+\.[0-9]+\.[0-9]+$' "Version must be MAJOR.MINOR.PATCH."
+require_match "$DMG_SHA256" '^[0-9a-f]{64}$' "DMG SHA-256 must be 64 lowercase hex characters."
+require_match "$REPOSITORY" '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' "Repository must be owner/name."
 
 cat <<RUBY
 cask "macmaid" do

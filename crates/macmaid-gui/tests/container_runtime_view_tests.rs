@@ -8,8 +8,8 @@ use macmaid_core::container_runtimes::{
 use macmaid_core::i18n::{translate, Language};
 use macmaid_gui::theme::ThemeMode;
 use macmaid_gui::views::developer::{
-    docker_usage_text, render_developer_storage_view, runtime_title, DeveloperStorageAction,
-    DeveloperStorageViewState,
+    docker_usage_text, render_developer_storage_view, runtime_size_text, runtime_title,
+    DeveloperStorageAction, DeveloperStorageViewState,
 };
 use std::path::PathBuf;
 
@@ -28,6 +28,7 @@ fn fixture_runtimes() -> Vec<ContainerRuntime> {
             profile: None,
             data_paths: vec![PathBuf::from("/fixture/orbstack")],
             disk_bytes: 9_000_000_000,
+            disk_complete: true,
             state: RuntimeState::Running,
             docker_socket: Some(PathBuf::from("/fixture/orbstack/docker.sock")),
             docker_usage: DockerUsage::Available(vec![
@@ -42,6 +43,7 @@ fn fixture_runtimes() -> Vec<ContainerRuntime> {
             profile: Some("default".into()),
             data_paths: vec![PathBuf::from("/fixture/colima")],
             disk_bytes: 5_500_000_000,
+            disk_complete: true,
             state: RuntimeState::Stopped,
             docker_socket: Some(PathBuf::from("/fixture/colima/docker.sock")),
             docker_usage: DockerUsage::NotRunning,
@@ -152,4 +154,27 @@ fn every_docker_usage_state_has_a_turkish_line() {
         assert!(turkish.contains(label), "{turkish}");
     }
     assert!(!turkish.contains("Images") && !turkish.contains("reclaimable"));
+}
+
+#[test]
+fn unattached_lima_disks_and_incomplete_sizes_are_labelled() {
+    let mut runtime = fixture_runtimes().remove(1);
+    runtime.kind = RuntimeKind::Lima;
+    runtime.profile = None;
+    runtime.docker_socket = None;
+    for language in [Language::English, Language::Turkish] {
+        let title = runtime_title(&runtime, language);
+        assert!(
+            title.contains(translate("Unattached disks", language)),
+            "{title}"
+        );
+    }
+    assert_eq!(
+        translate("Unattached disks", Language::Turkish),
+        "Bağlı olmayan diskler"
+    );
+
+    assert!(!runtime_size_text(&runtime).starts_with('≥'));
+    runtime.disk_complete = false;
+    assert!(runtime_size_text(&runtime).starts_with("≥ "));
 }

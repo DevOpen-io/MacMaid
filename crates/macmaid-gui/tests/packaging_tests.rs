@@ -141,6 +141,7 @@ fn generated_cask_supports_intel_and_apple_silicon_on_ventura() {
 #[test]
 fn cask_generator_rejects_malformed_release_inputs() {
     let sha = "6a31fe98ebf0cc5c6f00459383d1844287001441f4f3bcd020ce14dca3f30bd6";
+    let multiline_sha = format!("{sha}\nsystem \"x\"");
     for args in [
         vec!["1.2", sha, "DevOpen-io/MacMaid"],
         vec!["1.2.3", "not-a-sha", "DevOpen-io/MacMaid"],
@@ -148,6 +149,9 @@ fn cask_generator_rejects_malformed_release_inputs() {
         vec!["1.2.3", sha, "DevOpen-io"],
         vec!["1.2.3", sha, "DevOpen-io/MacMaid\"; system \"x"],
         vec!["1.2.3", sha],
+        vec!["1.2.3\nsystem \"x\"", sha, "DevOpen-io/MacMaid"],
+        vec!["1.2.3", &multiline_sha, "DevOpen-io/MacMaid"],
+        vec!["1.2.3", sha, "DevOpen-io/MacMaid\nsystem \"x\""],
     ] {
         let output = generate_cask(&args);
         assert!(!output.status.success(), "accepted {args:?}");
