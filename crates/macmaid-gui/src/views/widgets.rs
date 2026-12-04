@@ -273,8 +273,12 @@ pub fn metric_card(
 pub fn checkbox(ui: &mut egui::Ui, theme: &ThemeMode, checked: &mut bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), Sense::click());
     let hovered = response.hovered();
+    let mut response = response;
     if response.clicked() {
         *checked = !*checked;
+        // Callers persist the new value only when the response reports a change. Without this,
+        // a local copy of the flag flips for one frame and is discarded.
+        response.mark_changed();
     }
     let radius = CornerRadius::same(3);
     if *checked {
