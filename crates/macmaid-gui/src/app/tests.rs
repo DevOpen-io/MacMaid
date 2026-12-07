@@ -654,3 +654,26 @@ fn staging_is_refused_while_the_list_is_being_rescanned() {
     assert!(app.review_modal.staged.is_none());
     assert!(!app.refuse_while_scanning(false));
 }
+
+#[test]
+#[ignore = "resource stress; run explicitly with --ignored"]
+fn stress_review_open_and_cancel_cycles() {
+    // Cancelling a review drops the staged plan and token; a long session must not retain either.
+    // The controller is exercised directly because a keyboard cannot click the modal controls.
+    let ctx = egui::Context::default();
+    let mut app = MacMaidGuiApp::new();
+    for cycle in 0..100 {
+        app.review_modal.staged = Some(staged_snapshot_review());
+        app.review_modal.staged_at = Some(Instant::now());
+        app.review_modal.allow_extra_opt_in = true;
+        app.handle_modal_action(ModalAction::Cancel, &ctx);
+        assert!(
+            app.review_modal.staged.is_none(),
+            "cycle {cycle}: cancellation must release the staged plan"
+        );
+        assert!(
+            app.review_modal.staged_at.is_none() && !app.review_modal.allow_extra_opt_in,
+            "cycle {cycle}: cancellation must reset the modal state"
+        );
+    }
+}
