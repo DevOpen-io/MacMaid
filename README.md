@@ -110,8 +110,13 @@ make check                  # fmt, clippy and tests
 make build-app              # build MacMaid.app
 make dmg                    # build the DMG
 BUILD_ARCH=universal make dmg  # build the universal (arm64 + x86_64) release DMG
-./scripts/test-sandboxed.sh # full suite with network and write isolation
+./scripts/test-sandboxed.sh # full suite with network, IPC and write isolation
+./scripts/bench/fixtures.sh build/bench/home-1k 1000   # disposable benchmark home
+./scripts/manual-smoke.sh setup                        # fixture for the human review test
 ```
+
+The mandatory human review/cancel/execute/restore checklist is in
+[`docs/MANUAL_SMOKE_TEST.md`](docs/MANUAL_SMOKE_TEST.md).
 
 ## Data
 

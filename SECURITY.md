@@ -23,7 +23,7 @@ MacMaid enforces the following gates:
 2. Every mutation is staged as an exact review plan before execution.
 3. Review tokens are signed, plan-bound, time-limited and single-use.
 4. The token and typed operation are stored together in core; the UI cannot substitute another action.
-5. Targets are revalidated immediately before mutation.
+5. The reviewed target's `(device, inode)` is captured when the plan is staged and compared again before the first mutation, so a path renamed aside and recreated cannot substitute an unreviewed object. Targets are revalidated immediately before mutation.
 6. Symlinked ancestors and non-user-owned targets are rejected.
 7. File deletion traverses with no-follow directory descriptors.
 8. Trash moves use `renameatx_np` with `RENAME_EXCL`.
@@ -55,6 +55,8 @@ Additional rules:
 - A recursive cleanup blocks mutation of the whole item before deleting anything when its preflight observes a whitelist-protected entry inside it, including a rule that matches only a nested descendant. The preflight is point-in-time: filesystem or policy changes after the walk are not covered by that guarantee.
 - Disk Analyzer never permanently deletes. Selected user items move to Trash.
 - `.app`, Photo libraries and protected Library content are not analyzer trash targets.
+- Homebrew is resolved only from `/opt/homebrew/bin/brew` and `/usr/local/bin/brew`; `PATH` is never consulted for a manager action. The Docker CLI is resolved from fixed install locations, and a symlinked runtime socket is never connected.
+- The History reader opens the audit log with `O_NOFOLLOW` and refuses a symlinked log; the log stays user-owned and mode 0600.
 - Application removal requires proven ownership: a Homebrew cask that declares the installed `.app` artifact, an App Store bundle with its receipt, or an unmanaged user-owned bundle. A pkg-owned or unverified bundle is refused.
 - A manager-owned bundle is removed only by its manager command (`brew uninstall --cask <token>`), never by raw recursive deletion, and a failed manager command never falls back to the Trash.
 - Every application removal is a reviewed plan with a single-use token; execution re-verifies ownership, running state, bundle identity and each component path, and a running application is never removed.
@@ -87,7 +89,7 @@ Time Machine thinning is a separate high-risk command. It requires explicit revi
 
 ## Recovery
 
-Restore is staged and reviewed like any other operation. It accepts only a user-owned item currently inside `~/.Trash` whose device and inode match the ones recorded when MacMaid moved it there (records written before identities were recorded are accepted as before). The destination must be below the current user's home, have an existing user-owned parent, contain no symlinked ancestor and not already exist. Restore uses exclusive rename and verifies inode identity.
+Restore is staged and reviewed like any other operation. It accepts only a user-owned item currently inside `~/.Trash` whose device and inode match the ones recorded when MacMaid moved it there. A record without an identity cannot prove which object it describes, so it is shown as not restorable instead of being accepted. The destination must be below the current user's home, have an existing user-owned parent, contain no symlinked ancestor and not already exist. Restore uses exclusive rename and verifies inode identity.
 
 ## Audit logging
 

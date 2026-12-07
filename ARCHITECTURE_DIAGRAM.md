@@ -86,12 +86,22 @@ mutating core function. The destructive path always runs through `OperationServi
 ## Verification harnesses
 
 - `scripts/test-sandboxed.sh` runs the workspace suite inside `sandbox-exec` with a disposable
-  `HOME`/`TMPDIR`, no network and no signals outside the sandbox. It fails closed when the sandbox
-  is unavailable, and CI runs it in both the quality gate and the release workflow.
-- `crates/macmaid-core/examples/treemap_bench.rs` times the immediate listing, the measurement walk
-  and the analyzer over a disposable fixture so a performance claim has a repeatable number.
+  `HOME`/`TMPDIR`. It denies TCP/UDP, writes outside the fixture and signals to unrelated
+  processes, and restricts Unix socket bind/connect to paths below the fixture, so host Docker and
+  SSH agent sockets are unreachable. Positive and negative probes for each boundary run before any
+  test; the harness fails closed when a probe fails. CI runs it in the quality gate and the release
+  workflow.
+- `scripts/bench/fixtures.sh` builds disposable 1k/10k/100k-file homes with hard links, sparse
+  files, a deep chain, Unicode names, an unreadable directory and duplicate content.
+- `crates/macmaid-core/examples/scan_bench.rs` times Smart Clean, Project Purge, Duplicate Finder,
+  Large Files, Storage Treemap, Developer Storage, the application inventory and cancellation.
+- `scripts/bench/app-bench.sh` measures native startup to first window, idle CPU/RSS, threads, file
+  descriptors, active-scan memory and shutdown with a worker active. `scripts/bench/stress-app.sh`
+  repeats navigation and rescans and reports the resource series over 100 cycles.
 - `crates/macmaid-gui/examples/ui_visual_capture.rs` renders populated views with fixture data and
   writes the screenshots used in the README; it never scans the filesystem or stages an operation.
+- `scripts/manual-smoke.sh` creates and verifies the disposable home used by the mandatory manual
+  review/cancel/execute/restore checklist in `docs/MANUAL_SMOKE_TEST.md`.
 
 ## Data layout
 
