@@ -58,9 +58,6 @@ use macmaid_core::cancellation::CancellationToken;
 use macmaid_core::config::{AppSettings, Config};
 use macmaid_core::container_runtimes::{ContainerRuntime, ContainerRuntimeInventory};
 use macmaid_core::developer::{DeveloperSection, DeveloperStorageCenter};
-
-/// Cleanable developer sections plus the read-only container runtime inventory.
-type DeveloperScan = (Vec<DeveloperSection>, Vec<ContainerRuntime>);
 use macmaid_core::doctor::Doctor;
 use macmaid_core::duplicates::DuplicateFinder;
 use macmaid_core::i18n::{translate, Language};
@@ -84,6 +81,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 type HistoryResult = Result<(Vec<OperationRecord>, Vec<RestorableItem>), String>;
+/// Cleanable developer sections plus the read-only container runtime inventory.
+type DeveloperScan = (Vec<DeveloperSection>, Vec<ContainerRuntime>);
 
 /// The one Storage Treemap worker that may be running, and the token that stops it when the user
 /// navigates before it finishes.
