@@ -1194,3 +1194,142 @@ fn a_whole_package_may_be_trashed_deliberately_but_never_its_contents_or_an_app(
         other => panic!("an application bundle is never a target, got {other:?}"),
     }
 }
+
+#[test]
+fn a_reviewed_path_replaced_after_review_is_not_deleted() {
+    const TEST_NAME: &str = "a_reviewed_path_replaced_after_review_is_not_deleted";
+    if !isolated_home::run_in_child(TEST_NAME) {
+        return;
+    }
+    let home = prepared_home();
+    let victim = home.join("Library/Caches/com.example.victim");
+    write(&victim.join("reviewed.bin"), b"reviewed");
+    let aside = home.join("Library/Caches/com.example.victim-aside");
+
+    let service = OperationService::new();
+    let staged = service
+        .stage_clean(vec![item(
+            CleanupCategory::UserCaches,
+            Some(victim.clone()),
+            RiskLevel::Safe,
+            CleanupAction::remove_path(),
+        )])
+        .expect("stage the reviewed cache");
+
+    // The reviewed path is moved aside and a different directory takes the same name.
+    fs::rename(&victim, &aside).expect("move reviewed directory aside");
+    write(&victim.join("unreviewed.bin"), b"must survive");
+
+    let error = service
+        .execute(staged, false)
+        .expect_err("a replaced target must not be deleted");
+    assert!(error.contains("changed after review"), "{error}");
+    assert!(
+        victim.join("unreviewed.bin").is_file(),
+        "the unreviewed replacement must survive"
+    );
+    assert!(
+        aside.join("reviewed.bin").is_file(),
+        "the reviewed object must still be at the path it was moved to"
+    );
+}
+
+#[test]
+fn a_reviewed_file_replaced_after_review_is_not_moved_to_trash() {
+    const TEST_NAME: &str = "a_reviewed_file_replaced_after_review_is_not_moved_to_trash";
+    if !isolated_home::run_in_child(TEST_NAME) {
+        return;
+    }
+    let home = prepared_home();
+    let victim = home.join("Documents/reviewed.txt");
+    write(&victim, b"reviewed");
+    let aside = home.join("Documents/reviewed-aside.txt");
+
+    let service = OperationService::new();
+    let staged = service
+        .stage_trash(
+            macmaid_core::operations::TrashSource::Analyzer,
+            vec![victim.clone()],
+        )
+        .expect("stage the reviewed file");
+
+    fs::rename(&victim, &aside).expect("move reviewed file aside");
+    write(&victim, b"must survive");
+
+    let error = service
+        .execute(staged, true)
+        .expect_err("a replaced file must not be moved to the Trash");
+    assert!(error.contains("changed after review"), "{error}");
+    assert_eq!(fs::read(&victim).expect("replacement"), b"must survive");
+    assert_eq!(fs::read(&aside).expect("reviewed file"), b"reviewed");
+    assert!(
+        !home.join(".Trash").join("reviewed.txt").exists(),
+        "nothing may be moved into the Trash for a replaced target"
+    );
+}
+
+#[test]
+fn a_legacy_history_record_without_identity_is_not_restorable() {
+    const TEST_NAME: &str = "a_legacy_history_record_without_identity_is_not_restorable";
+    if !isolated_home::run_in_child(TEST_NAME) {
+        return;
+    }
+    use macmaid_core::recovery::RecoveryCenter;
+    use macmaid_core::reporting::OperationRecord;
+
+    let home = prepared_home();
+    let log_dir = home.join("Library/Logs/MacMaid");
+    fs::create_dir_all(&log_dir).expect("log dir");
+    fs::set_permissions(&log_dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+    let trash = home.join(".Trash");
+    let trashed = trash.join("legacy.txt");
+    write(&trashed, b"a file that later took the Trash name");
+    fs::create_dir_all(home.join("Documents")).expect("documents");
+    let original = home.join("Documents/legacy.txt");
+
+    let record = OperationRecord {
+        timestamp: "2026-01-01T00:00:00Z".into(),
+        operation_id: "legacy-operation".into(),
+        event_type: Some("item".into()),
+        category: Some("Analyzer".into()),
+        label: Some("legacy.txt".into()),
+        path: Some(original.to_string_lossy().to_string()),
+        status: "success".into(),
+        error: None,
+        trash_path: Some(trashed.to_string_lossy().to_string()),
+        trash_identity: None,
+        processed_estimated_bytes: 1,
+        estimated_reclaimed_bytes: 1,
+        reclaim_status: None,
+        details: None,
+        freed: None,
+        failed: None,
+        skipped: None,
+        scanned_estimated_bytes: None,
+        trash_moved_estimated_bytes: None,
+        observed_free_bytes_delta: None,
+    };
+    fs::write(
+        log_dir.join("operations.jsonl"),
+        format!("{}\n", serde_json::to_string(&record).expect("record json")),
+    )
+    .expect("history log");
+
+    let restorable = RecoveryCenter::list_restorable(10);
+    assert_eq!(restorable.len(), 1);
+    assert!(
+        !restorable[0].exists_in_trash,
+        "a record without identity cannot prove the Trash object"
+    );
+    let error = RecoveryCenter::restore(&trashed, &original)
+        .expect_err("a legacy record must not authorize a restore");
+    assert!(error.contains("no longer the one"), "{error}");
+    assert_eq!(
+        fs::read(&trashed).expect("trashed file"),
+        b"a file that later took the Trash name"
+    );
+    assert!(
+        !original.exists(),
+        "nothing may be restored for a legacy record"
+    );
+}
