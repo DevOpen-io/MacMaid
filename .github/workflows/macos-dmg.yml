@@ -36,7 +36,12 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Workspace Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+
+      - name: Sandboxed Tests
+        run: |
+          chmod +x scripts/test-sandboxed.sh
+          ./scripts/test-sandboxed.sh
 
       - name: Build Application Bundle
         run: |
