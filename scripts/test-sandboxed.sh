@@ -15,9 +15,11 @@
 #   2. Discovers the test executables from cargo's JSON artifact messages, so a stale binary in
 #      `target/debug/deps` is never executed by accident.
 #   3. Runs each executable under `sandbox-exec` with `HOME` and `TMPDIR` pointing at a fresh
-#      disposable fixture below `build/test-sandbox/`. The sandbox denies all network access, all
-#      writes outside that fixture (plus `/dev/null` and `/dev/tty`) and every signal to a process
-#      outside the sandbox, so a process-control test can only signal the children it started.
+#      disposable fixture below `build/test-sandbox/`. The sandbox denies TCP/UDP network access,
+#      all writes outside that fixture (plus `/dev/null` and `/dev/tty`) and every signal to a
+#      process outside the sandbox, so a process-control test can only signal the children it
+#      started. Local Unix-socket binds stay allowed for IPC fixtures; they are not network
+#      access.
 #      Before anything runs, a self-check proves each of these boundaries is enforced.
 #   4. Always runs `cargo test --workspace --doc` inside the same sandbox, with the doctest build
 #      directory below the fixture. Doctests execute through rustdoc, so they need their own
@@ -98,8 +100,10 @@ resolved_cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
 resolved_rustup_home="${RUSTUP_HOME:-${HOME}/.rustup}"
 
 mkdir -p "$FIXTURE_PARENT"
-run_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
-fixture="$(mktemp -d "$FIXTURE_PARENT/run-$run_id.XXXXXX")"
+# The fixture name is deliberately short. Tests bind Unix sockets under the disposable TMPDIR and
+# macOS limits a socket path to just under 104 bytes; a timestamped directory name leaves too
+# little room once the checkout path is long.
+fixture="$(mktemp -d "$FIXTURE_PARENT/sb.XXXXXX")"
 # Canonicalize so the fixture path has no symlinked ancestors, which the product rejects.
 fixture="$(cd "$fixture" && pwd -P)"
 fixture_home="$fixture/home"
@@ -116,7 +120,7 @@ cleanup() {
             echo "fixture kept at: $fixture"
         else
             case "$fixture" in
-                "$FIXTURE_PARENT"/run-*) rm -rf -- "$fixture" ;;
+                "$FIXTURE_PARENT"/sb.*) rm -rf -- "$fixture" ;;
                 *) echo "refusing to remove unexpected path: $fixture" >&2 ;;
             esac
         fi
@@ -138,10 +142,15 @@ mkdir -p \
     "$fixture_tmp"
 chmod 700 "$fixture_home/.Trash"
 
+# A local Unix socket is IPC, not network access: the runtime-inventory test binds and connects to
+# one to prove the Docker CLI is asked about the exact socket it discovered. TCP/UDP stays fully
+# denied below.
 cat >"$profile_path" <<EOF
 (version 1)
 (allow default)
 (deny network*)
+(allow network-bind (local unix-socket))
+(allow network-outbound (local unix-socket))
 (deny signal)
 (allow signal (target same-sandbox))
 (deny file-write*)
@@ -200,9 +209,9 @@ run_self_check() {
         echo "  failed: writes inside the fixture were rejected" >&2
         status=1
     fi
-    if sandboxed /usr/bin/touch "$FIXTURE_PARENT/self-check-escape-$run_id" >/dev/null 2>&1; then
+    if sandboxed /usr/bin/touch "$FIXTURE_PARENT/self-check-escape-$$" >/dev/null 2>&1; then
         echo "  failed: writes outside the fixture were allowed" >&2
-        rm -f -- "$FIXTURE_PARENT/self-check-escape-$run_id"
+        rm -f -- "$FIXTURE_PARENT/self-check-escape-$$"
         status=1
     else
         echo "  ok: writes outside the fixture are rejected"

@@ -450,12 +450,13 @@ fn empty_or_garbage_docker_output_is_rejected() {
 #[test]
 fn the_system_probe_targets_the_runtime_socket_explicitly() {
     use std::os::unix::fs::PermissionsExt;
-    // Unix socket paths are limited to 104 bytes on macOS. sandbox-exec rejects writes outside the
-    // disposable fixture, so the socket lives in the fixture's own TMPDIR with a short name; the
-    // remaining files can use a longer temporary directory inside it.
+    // Unix socket paths are limited to just under 104 bytes on macOS. sandbox-exec rejects writes
+    // outside the disposable fixture, so the socket lives in the fixture's own TMPDIR and the
+    // harness keeps that path short; the remaining files can use a longer directory inside it.
     let tmp = std::env::temp_dir();
-    let socket = tmp.join(format!("mmrt{}.sock", std::process::id()));
-    let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind socket");
+    let socket = tmp.join(format!("s{}.sock", std::process::id()));
+    let _listener = std::os::unix::net::UnixListener::bind(&socket)
+        .unwrap_or_else(|error| panic!("bind {}: {error}", socket.display()));
     let dir = tempfile::Builder::new()
         .prefix("mmrt")
         .tempdir_in(&tmp)
