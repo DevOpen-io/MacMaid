@@ -27,7 +27,9 @@ English and Turkish, in light and dark appearance.
 - **Smart Downloads** — installers, archives, stale partial downloads and verified copies.
 - **Browser Privacy** — disposable browser caches; cookies, sessions and history are never
   selectable.
-- **Memory & CPU** — process memory and CPU; graceful stop only by default.
+- **Memory & CPU** — process memory and CPU with a ten-minute growth window, a per-process
+  history graph, the remaining measurement time and the parent application icon; graceful stop
+  only by default.
 - **Health & Doctor** — macOS capabilities, Full Disk Access limits and local snapshots.
 - **History & Recovery** — operation history and restore of items still in the Trash.
 - **Settings** — English/Turkish, light/dark, protected-path whitelist and update checks.

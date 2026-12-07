@@ -196,6 +196,14 @@ fn test_process_plan_and_token() {
         growth_bytes_per_sec: 0.0,
         start_time: 1700000000,
         uid: Some(501),
+        bundle_path: None,
+        growth_bytes: None,
+        growing: false,
+        history_ready: false,
+        growth_window_seconds: 600,
+        growth_elapsed_seconds: 0,
+        growth_remaining_seconds: 600,
+        memory_history: Vec::new(),
     };
 
     let plan = process_plan(&proc, false);

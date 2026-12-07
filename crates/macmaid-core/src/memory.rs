@@ -5,7 +5,18 @@ use std::sync::Mutex;
 use std::time::Instant;
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
-pub const GROWTH_WINDOW_SECONDS: u64 = 120;
+/// One sample every five seconds, over a ten-minute growth window. A process must be watched for
+/// the whole window before a growth number is reported, so a short spike can never be presented
+/// as sustained growth.
+pub const SAMPLE_INTERVAL_SECONDS: u64 = 5;
+pub const GROWTH_WINDOW_SECONDS: u64 = 10 * 60;
+pub const HISTORY_RETENTION_SECONDS: u64 = GROWTH_WINDOW_SECONDS + 2 * SAMPLE_INTERVAL_SECONDS;
+pub const GROWTH_BUCKET_COUNT: usize = 10;
+pub const GROWTH_REQUIRED_INCREASING_BUCKETS: usize = 7;
+pub const GROWTH_MINIMUM_BYTES: u64 = 256 * 1024 * 1024;
+pub const GROWTH_MINIMUM_RATIO: f64 = 0.25;
+pub const GROWTH_WINDOW_TOLERANCE_SECONDS: u64 = 5;
+pub const MAX_UI_HISTORY_POINTS: usize = 121;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,6 +33,27 @@ pub struct ProcessInfo {
     pub growth_bytes_per_sec: f64,
     pub start_time: u64,
     pub uid: Option<u32>,
+    /// Outermost `.app` bundle containing the executable, for grouping and the parent icon.
+    pub bundle_path: Option<String>,
+    /// Median change across the ten-minute window, once the window is complete.
+    pub growth_bytes: Option<i64>,
+    pub growing: bool,
+    pub history_ready: bool,
+    pub growth_window_seconds: u64,
+    pub growth_elapsed_seconds: u64,
+    pub growth_remaining_seconds: u64,
+    /// Downsampled resident-memory history, oldest first, for the row sparkline and detail graph.
+    pub memory_history: Vec<u64>,
+}
+
+/// Result of the ten-minute growth detector.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GrowthStats {
+    pub bytes: Option<i64>,
+    pub growing: bool,
+    pub ready: bool,
+    pub elapsed_seconds: u64,
+    pub remaining_seconds: u64,
 }
 
 struct ProcessHistory {
@@ -139,20 +171,27 @@ impl MemoryService {
                 entry.start_time = start_time;
                 entry.samples.clear();
             }
-            entry.samples.push((now, rss));
+            // A manual refresh inside the sampling interval must not add a second sample, or the
+            // ten-minute buckets would be weighted by how often the user clicked.
+            let should_sample = entry.samples.last().is_none_or(|(last, _)| {
+                now.duration_since(*last).as_secs() >= SAMPLE_INTERVAL_SECONDS
+            });
+            if should_sample {
+                entry.samples.push((now, rss));
+            }
+            entry
+                .samples
+                .retain(|(t, _)| now.duration_since(*t).as_secs() <= HISTORY_RETENTION_SECONDS);
 
-            let growth_rate = if entry.samples.len() >= 3 {
-                let first = entry.samples.first().expect("non-empty history");
-                let last = entry.samples.last().expect("non-empty history");
-                let dur = last.0.duration_since(first.0).as_secs_f64();
-                if dur > 1.0 {
-                    (last.1 as f64 - first.1 as f64) / dur
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
+            let growth = compute_growth(&entry.samples, now);
+            let memory_history: Vec<u64> = entry
+                .samples
+                .iter()
+                .rev()
+                .take(MAX_UI_HISTORY_POINTS)
+                .rev()
+                .map(|(_, bytes)| *bytes)
+                .collect();
 
             let uid = proc_.user_id().map(|u| **u);
             let is_protected = raw_pid == 1
@@ -160,9 +199,14 @@ impl MemoryService {
                 || is_protected_process(&self.protected_names, &name, &exe)
                 || uid.is_none_or(|process_uid| process_uid != current_uid);
 
+            let bundle_path = bundle_root(&exe);
+            let application = bundle_path
+                .as_deref()
+                .and_then(|bundle| Path::new(bundle).file_stem())
+                .map(|name| name.to_string_lossy().to_string());
             let category = if is_protected {
                 "protected"
-            } else if exe.contains(".app/Contents/") {
+            } else if bundle_path.is_some() {
                 "applications"
             } else if exe.contains("/node")
                 || exe.contains("/cargo")
@@ -179,8 +223,6 @@ impl MemoryService {
                 "system"
             };
 
-            let application = application_name_for_executable(&exe);
-
             results.push(ProcessInfo {
                 pid: raw_pid,
                 ppid,
@@ -191,9 +233,18 @@ impl MemoryService {
                 cpu_percent: cpu,
                 category: category.into(),
                 is_protected,
-                growth_bytes_per_sec: growth_rate,
+                growth_bytes_per_sec: growth.bytes.unwrap_or(0) as f64
+                    / GROWTH_WINDOW_SECONDS as f64,
                 start_time,
                 uid,
+                bundle_path,
+                growth_bytes: growth.bytes,
+                growing: growth.growing,
+                history_ready: growth.ready,
+                growth_window_seconds: GROWTH_WINDOW_SECONDS,
+                growth_elapsed_seconds: growth.elapsed_seconds,
+                growth_remaining_seconds: growth.remaining_seconds,
+                memory_history,
             });
         }
 
@@ -306,10 +357,160 @@ pub fn is_protected_process<S: std::hash::BuildHasher>(
         || executable.contains("/usr/libexec/")
 }
 
-fn application_name_for_executable(executable: &str) -> Option<String> {
-    let marker = executable.find(".app/Contents/")?;
-    let bundle = &executable[..marker + 4];
-    Path::new(bundle)
-        .file_name()
-        .map(|name| name.to_string_lossy().trim_end_matches(".app").to_string())
+/// Outermost `*.app` bundle containing the executable. Helper frameworks and nested helper
+/// bundles still live inside the outer application, so the first boundary wins: a Chrome Helper
+/// under `Google Chrome.app/Contents/Frameworks/...` resolves to Google Chrome.
+pub fn bundle_root(executable: &str) -> Option<String> {
+    let end = executable.find(".app/")?;
+    Some(executable[..end + ".app".len()].to_string())
+}
+
+/// Ten-minute growth detector.
+///
+/// The window is divided into ten one-minute buckets and each bucket is reduced to the median of
+/// its samples, so one noisy sample cannot make a process look like it is leaking. A number is
+/// only reported once every bucket exists and the window is complete; growth requires at least
+/// 256 MiB, at least a 25% increase over the first bucket, and seven increasing bucket medians.
+pub fn compute_growth(samples: &[(Instant, u64)], now: Instant) -> GrowthStats {
+    let window_start = now
+        .checked_sub(std::time::Duration::from_secs(GROWTH_WINDOW_SECONDS))
+        .unwrap_or(now);
+    let window: Vec<(Instant, u64)> = samples
+        .iter()
+        .copied()
+        .filter(|(at, _)| *at >= window_start)
+        .collect();
+    let Some(&(first_at, _)) = window.first() else {
+        return GrowthStats {
+            remaining_seconds: GROWTH_WINDOW_SECONDS,
+            ..GrowthStats::default()
+        };
+    };
+
+    let elapsed = now
+        .duration_since(first_at)
+        .as_secs()
+        .min(GROWTH_WINDOW_SECONDS);
+    let remaining = GROWTH_WINDOW_SECONDS.saturating_sub(elapsed);
+
+    let mut buckets: Vec<Vec<u64>> = vec![Vec::new(); GROWTH_BUCKET_COUNT];
+    for (at, bytes) in &window {
+        let offset = at.duration_since(first_at).as_secs() / 60;
+        let index = (offset as usize).min(GROWTH_BUCKET_COUNT - 1);
+        buckets[index].push(*bytes);
+    }
+    let ready = elapsed + GROWTH_WINDOW_TOLERANCE_SECONDS >= GROWTH_WINDOW_SECONDS
+        && buckets.iter().all(|bucket| !bucket.is_empty());
+    if !ready {
+        return GrowthStats {
+            bytes: None,
+            growing: false,
+            ready: false,
+            elapsed_seconds: elapsed,
+            remaining_seconds: remaining,
+        };
+    }
+
+    let medians: Vec<i64> = buckets
+        .iter()
+        .map(|bucket| {
+            let mut sorted = bucket.clone();
+            sorted.sort_unstable();
+            if sorted.len() % 2 == 0 {
+                let middle = sorted.len() / 2;
+                ((sorted[middle - 1] + sorted[middle]) / 2) as i64
+            } else {
+                sorted[sorted.len() / 2] as i64
+            }
+        })
+        .collect();
+    let delta = medians[GROWTH_BUCKET_COUNT - 1] - medians[0];
+    let increasing = medians.windows(2).filter(|pair| pair[1] > pair[0]).count();
+    let growing = delta >= GROWTH_MINIMUM_BYTES as i64
+        && (delta as f64) > (medians[0] as f64) * GROWTH_MINIMUM_RATIO
+        && increasing >= GROWTH_REQUIRED_INCREASING_BUCKETS;
+    GrowthStats {
+        bytes: Some(delta),
+        growing,
+        ready: true,
+        elapsed_seconds: elapsed,
+        remaining_seconds: remaining,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn series(now: Instant, values: &[u64]) -> Vec<(Instant, u64)> {
+        let count = values.len();
+        values
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| {
+                let age = 60 * (count - 1 - index) as u64;
+                (now - Duration::from_secs(age), *bytes)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn growth_is_not_reported_before_the_window_is_complete() {
+        let now = Instant::now();
+        let values: Vec<u64> = (0..6)
+            .map(|i| 512 * 1024 * 1024 + i * 40 * 1024 * 1024)
+            .collect();
+        let stats = compute_growth(&series(now, &values), now);
+        assert!(!stats.ready);
+        assert_eq!(stats.bytes, None);
+        assert_eq!(stats.elapsed_seconds, 300);
+        assert_eq!(stats.remaining_seconds, 300);
+    }
+
+    #[test]
+    fn seven_increasing_buckets_over_256_mib_are_sustained_growth() {
+        let now = Instant::now();
+        let values: Vec<u64> = (0..11)
+            .map(|i| 512 * 1024 * 1024 + i * 40 * 1024 * 1024)
+            .collect();
+        let stats = compute_growth(&series(now, &values), now);
+        assert!(stats.ready);
+        assert!(stats.growing);
+        assert_eq!(stats.bytes, Some(380 * 1024 * 1024));
+        assert_eq!(stats.remaining_seconds, 0);
+    }
+
+    #[test]
+    fn a_flat_series_is_ready_but_not_growing() {
+        let now = Instant::now();
+        let values = vec![512 * 1024 * 1024; 11];
+        let stats = compute_growth(&series(now, &values), now);
+        assert!(stats.ready);
+        assert!(!stats.growing);
+        assert_eq!(stats.bytes, Some(0));
+    }
+
+    #[test]
+    fn a_short_spike_is_not_sustained_growth() {
+        let now = Instant::now();
+        let mut values = vec![512 * 1024 * 1024; 11];
+        values[9] = 1024 * 1024 * 1024;
+        values[10] = 1400 * 1024 * 1024;
+        let stats = compute_growth(&series(now, &values), now);
+        assert!(stats.ready);
+        assert!(!stats.growing);
+    }
+
+    #[test]
+    fn bundle_root_stops_at_the_outermost_app() {
+        assert_eq!(
+            bundle_root(
+                "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper"
+            )
+            .as_deref(),
+            Some("/Applications/Google Chrome.app")
+        );
+        assert_eq!(bundle_root("/usr/bin/python3"), None);
+    }
 }
