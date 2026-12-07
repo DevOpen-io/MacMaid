@@ -10,7 +10,7 @@ use sysinfo::{ProcessesToUpdate, System};
 use crate::cancellation::CancellationToken;
 use crate::cleaner::Cleaner;
 use crate::safety::dirs_home;
-use crate::system::{run_command, size_of, which};
+use crate::system::{brew_executable, run_command, size_of};
 
 /// How a bundle is owned, established from evidence rather than a name guess.
 ///
@@ -113,7 +113,7 @@ impl ApplicationManager {
         let search_roots = [PathBuf::from("/Applications"), home.join("Applications")];
 
         let (homebrew_casks, cask_app_map) = Self::detect_homebrew_casks();
-        let brew_binary = which("brew");
+        let brew_binary = brew_executable();
         let running_processes = Self::running_process_snapshot();
 
         for root in &search_roots {
@@ -303,7 +303,7 @@ impl ApplicationManager {
     fn detect_homebrew_casks() -> (HashSet<String>, std::collections::HashMap<String, String>) {
         let mut casks = HashSet::new();
         let mut app_map = std::collections::HashMap::new();
-        if let Some(brew) = which("brew") {
+        if let Some(brew) = brew_executable() {
             let res = run_command(
                 &brew.to_string_lossy(),
                 &["list", "--cask"],
@@ -474,7 +474,7 @@ impl ApplicationManager {
     /// claim disappeared (or appeared) between scan and execution is never removed on the old
     /// decision.
     pub fn verify_ownership(app: &InstalledApplication) -> AppOwnership {
-        let brew_binary = which("brew");
+        let brew_binary = brew_executable();
         let (_, cask_apps) = Self::detect_homebrew_casks();
         Self::detect_ownership(
             Path::new(&app.path),

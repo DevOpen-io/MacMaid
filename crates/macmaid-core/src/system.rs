@@ -106,6 +106,25 @@ pub fn run_command(
     }
 }
 
+/// The only Homebrew executables MacMaid treats as the cask manager.
+///
+/// They are absolute paths on purpose: resolving `brew` through `PATH` lets an unverified script
+/// in the user's environment perform a reviewed uninstall that claims to be a manager action.
+pub const BREW_EXECUTABLES: &[&str] = &["/opt/homebrew/bin/brew", "/usr/local/bin/brew"];
+
+/// Resolve Homebrew from the fixed prefixes, refusing a symlink or a non-executable file.
+pub fn brew_executable() -> Option<PathBuf> {
+    brew_executable_in(BREW_EXECUTABLES.iter().map(PathBuf::from))
+}
+
+fn brew_executable_in(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    candidates.into_iter().find(|candidate| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(candidate)
+            .is_ok_and(|meta| meta.file_type().is_file() && meta.permissions().mode() & 0o111 != 0)
+    })
+}
+
 pub fn which(name: &str) -> Option<PathBuf> {
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -393,5 +412,33 @@ pub fn macos_permission_report() -> PermissionReport {
         note:
             "Capability probe only; macOS does not expose a definitive Full Disk Access query API."
                 .into(),
+    }
+}
+
+#[cfg(test)]
+mod pinned_executable_tests {
+    use super::brew_executable_in;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_pinned_executable_is_a_regular_non_symlink_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("brew");
+        std::fs::write(&real, "#!/bin/sh\nexit 0\n").expect("write");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert_eq!(brew_executable_in([real.clone()]), Some(real.clone()));
+
+        let link = dir.path().join("linked-brew");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert_eq!(
+            brew_executable_in([link]),
+            None,
+            "a symlink is not a pinned manager"
+        );
+
+        let plain = dir.path().join("not-executable");
+        std::fs::write(&plain, "data").expect("write");
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert_eq!(brew_executable_in([plain]), None);
     }
 }

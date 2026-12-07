@@ -482,6 +482,14 @@ fn the_system_probe_targets_the_runtime_socket_explicitly() {
         !probe.socket_accepts(&args_file),
         "a regular file is not a socket"
     );
+    // A symlink that currently names the real socket is still refused: the endpoint a caller
+    // validated must be the endpoint that is connected to, not whatever the link points at now.
+    let alias = base.join("alias.sock");
+    std::os::unix::fs::symlink(&socket, &alias).expect("socket symlink");
+    assert!(
+        !probe.socket_accepts(&alias),
+        "a symlinked socket is never connected"
+    );
 
     let DockerQuery::Completed(result) = probe.docker_system_df(&socket, None) else {
         panic!("the configured CLI must run");
