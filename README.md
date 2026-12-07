@@ -19,7 +19,7 @@ English and Turkish, in light and dark appearance.
   removed through Homebrew; other apps and their selected components move to the Trash.
 - **Project Purge** — finds build and dependency folders such as `target/`, `node_modules/`,
   `.venv/`, `build/` and `dist/` that can be regenerated.
-- **Developer Storage** — Xcode, Cargo, Node.js, Python, Gradle, Bun and other tool caches.
+- **Developer Storage** — Xcode, Cargo, Node.js, Python, Gradle, Bun and other tool caches, plus a read-only view of container runtimes (Docker Desktop, OrbStack, Colima profiles, Lima instances): host disk used by each VM and, when the runtime is running, the `docker system df` breakdown from its own socket. Runtime data is never cleaned or started by MacMaid.
 - **Storage Treemap** — an interactive map of what occupies a folder.
 - **Duplicate Finder** — byte-exact duplicate detection; at least one copy of every group is
   always kept.
@@ -48,7 +48,7 @@ English and Turkish, in light and dark appearance.
 ## Requirements
 
 - macOS 13 Ventura or newer
-- Apple Silicon for the packaged DMG / Homebrew build
+- Apple Silicon or Intel: the packaged DMG / Homebrew build is universal (arm64 + x86_64)
 - Rust 1.87+ to build from source
 - Full Disk Access is optional
 
@@ -86,6 +86,7 @@ imported on first launch.
 make check                  # fmt, clippy and tests
 make build-app              # build MacMaid.app
 make dmg                    # build the DMG
+BUILD_ARCH=universal make dmg  # build the universal (arm64 + x86_64) release DMG
 ./scripts/test-sandboxed.sh # full suite with network and write isolation
 ```
 
