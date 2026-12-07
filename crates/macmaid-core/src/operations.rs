@@ -7,6 +7,7 @@ use crate::browser_storage::BrowserStorageInspector;
 use crate::cleaner::{reject_trash_emptying_with_trash_moves, require_normal_user, Cleaner};
 use crate::developer::{DeveloperSection, DeveloperStorageCenter};
 use crate::duplicates::{verify_duplicate_selection, DuplicateCheck, DuplicateGroup};
+use crate::fs_ops::TargetIdentity;
 use crate::memory::{MemoryService, ProcessInfo};
 use crate::models::{
     ActionType, CleanupAction, CleanupCategory, CleanupItem, OperationResult, RiskLevel,
@@ -71,21 +72,13 @@ enum OperationKind {
     },
 }
 
-/// The object a review named at staging time, so execution cannot act on a different object that
-/// later took the same path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct StagedIdentity {
-    device: u64,
-    inode: u64,
-}
-
 #[derive(Debug, Clone)]
 pub struct StagedOperation {
     plan: ReviewPlan,
     token: String,
     kind: OperationKind,
     /// Paths whose `(device, inode)` was captured when the plan and token were issued.
-    identities: Vec<(PathBuf, StagedIdentity)>,
+    identities: Vec<(PathBuf, TargetIdentity)>,
 }
 
 impl StagedOperation {
@@ -425,7 +418,7 @@ impl OperationService {
     /// A path that already disappeared is not recorded: the per-item revalidation reports it as a
     /// failure. Any other metadata error fails staging, because an unverifiable target cannot be
     /// reviewed safely.
-    fn capture_identities(kind: &OperationKind) -> Result<Vec<(PathBuf, StagedIdentity)>, String> {
+    fn capture_identities(kind: &OperationKind) -> Result<Vec<(PathBuf, TargetIdentity)>, String> {
         let mut paths: Vec<PathBuf> = Vec::new();
         match kind {
             OperationKind::Cleanup(items) | OperationKind::BrowserCaches { items } => {
@@ -458,14 +451,8 @@ impl OperationService {
 
         let mut identities = Vec::with_capacity(paths.len());
         for path in paths {
-            match std::fs::symlink_metadata(&path) {
-                Ok(meta) => identities.push((
-                    path,
-                    StagedIdentity {
-                        device: meta.dev(),
-                        inode: meta.ino(),
-                    },
-                )),
+            match TargetIdentity::of_path(&path) {
+                Ok(identity) => identities.push((path, identity)),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     return Err(format!(
@@ -478,7 +465,7 @@ impl OperationService {
         Ok(identities)
     }
 
-    fn verify_staged_identities(identities: &[(PathBuf, StagedIdentity)]) -> Result<(), String> {
+    fn verify_staged_identities(identities: &[(PathBuf, TargetIdentity)]) -> Result<(), String> {
         for (path, expected) in identities {
             match std::fs::symlink_metadata(path) {
                 Ok(meta) => {
@@ -522,6 +509,8 @@ impl OperationService {
         // paths are still the reviewed objects. A name that was moved aside and recreated between
         // review and execution is refused before the first mutation.
         Self::verify_staged_identities(&identities)?;
+        let identities: std::collections::HashMap<PathBuf, TargetIdentity> =
+            identities.into_iter().collect();
 
         let operation_id = uuid::Uuid::new_v4().to_string();
         let clean_already_logs_summary = matches!(
@@ -576,8 +565,13 @@ impl OperationService {
                     let result = if nothing_ran {
                         crate::models::OperationResult::default()
                     } else {
-                        self.cleaner
-                            .execute(&current, true, extra_opt_in, |_, _, _, _| {})?
+                        self.cleaner.execute_with_identities(
+                            &current,
+                            true,
+                            extra_opt_in,
+                            &identities,
+                            |_, _, _, _| {},
+                        )?
                     };
                     report = report_from_clean_result(plan.title.clone(), result);
                     report.failed += refused.len();
@@ -609,7 +603,16 @@ impl OperationService {
                     }
                 }
                 OperationKind::Developer(section) => {
-                    let reclaimed = DeveloperStorageCenter::clean_section(&section, &self.cleaner)?;
+                    let expected = section
+                        .path
+                        .as_ref()
+                        .and_then(|path| identities.get(&PathBuf::from(path)))
+                        .copied();
+                    let reclaimed = DeveloperStorageCenter::clean_section_with_identity(
+                        &section,
+                        &self.cleaner,
+                        expected,
+                    )?;
                     report.processed_bytes = reclaimed;
                     report.reclaimed_bytes = reclaimed;
                 }
@@ -726,9 +729,13 @@ impl OperationService {
                         item.path = Some(verified);
                         verified_items.push(item);
                     }
-                    let result =
-                        self.cleaner
-                            .execute(&verified_items, true, false, |_, _, _, _| {})?;
+                    let result = self.cleaner.execute_with_identities(
+                        &verified_items,
+                        true,
+                        false,
+                        &identities,
+                        |_, _, _, _| {},
+                    )?;
                     report = report_from_clean_result(plan.title.clone(), result);
                     report.scope = "browser".into();
                 }

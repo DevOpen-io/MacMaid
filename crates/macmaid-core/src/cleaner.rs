@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -5,13 +6,17 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::fs_ops::{move_to_trash_exclusive, remove_validated_path, unique_trash_destination};
+use crate::fs_ops::{
+    move_to_trash_exclusive, remove_children_of_directory, remove_validated_path_with_identity,
+    unique_trash_destination, TargetIdentity,
+};
 use crate::models::{
     ActionType, CleanupAction, CleanupCategory, CleanupItem, OperationResult, RiskLevel,
 };
 use crate::reporting::{AuditLogger, FreeSpaceProbe};
 use crate::safety::{
-    dirs_home, manual_cache_allowed, require_utf8_trash_target, PathSafety, PathSafetyError,
+    dirs_home, has_protected_bundle_component, require_utf8_trash_target, PathSafety,
+    PathSafetyError,
 };
 use crate::system::{human_bytes, process_running, run_command, size_of};
 
@@ -36,6 +41,31 @@ impl Cleaner {
         items: &[CleanupItem],
         apply: bool,
         allow_manual_fallback: bool,
+        progress: F,
+    ) -> Result<OperationResult, String>
+    where
+        F: FnMut(usize, usize, &CleanupItem, &str),
+    {
+        self.execute_with_identities(
+            items,
+            apply,
+            allow_manual_fallback,
+            &HashMap::new(),
+            progress,
+        )
+    }
+
+    /// Execute items whose reviewed identities were captured at staging.
+    ///
+    /// A path whose opened object no longer matches the captured device, inode, owner or kind is
+    /// refused. Cleaner callers that never staged a review pass an empty map and rely on the
+    /// path-level checks; the desktop application always comes through `OperationService`.
+    pub fn execute_with_identities<F>(
+        &self,
+        items: &[CleanupItem],
+        apply: bool,
+        allow_manual_fallback: bool,
+        identities: &HashMap<PathBuf, TargetIdentity>,
         mut progress: F,
     ) -> Result<OperationResult, String>
     where
@@ -113,7 +143,32 @@ impl Cleaner {
             };
             let before = measured_path.map(|p| size_of(p, None)).unwrap_or(0);
 
-            match self.execute_item(item, allow_manual_fallback) {
+            let expected = item
+                .path
+                .as_ref()
+                .and_then(|path| identities.get(path))
+                .copied();
+            let intent_destination = if item.action.kind == ActionType::MoveToTrash {
+                let path = item.path.as_deref().ok_or("missing path")?;
+                let destination =
+                    unique_trash_destination(path).map_err(|error| error.to_string())?;
+                if let Err(error) = self.logger.log_trash_intent(item, &destination) {
+                    result.failed += 1;
+                    let message = format!("restore intent could not be written: {error}");
+                    result.details.push(format!("{}: {message}", item.label));
+                    progress(index, items.len(), item, "failed");
+                    continue;
+                }
+                Some(destination)
+            } else {
+                None
+            };
+            match self.execute_item_checked(
+                item,
+                allow_manual_fallback,
+                expected,
+                intent_destination.as_deref(),
+            ) {
                 Ok(trash_destination) => {
                     let after = measured_path.map(|p| size_of(p, None)).unwrap_or(0);
                     let mut reclaimed = 0;
@@ -177,7 +232,7 @@ impl Cleaner {
                         "estimated_from_target_size"
                     };
 
-                    let _ = self.logger.log_item(
+                    let logged = self.logger.log_item(
                         item,
                         "success",
                         None,
@@ -187,6 +242,21 @@ impl Cleaner {
                         reclaimed,
                         Some(reclaim_status),
                     );
+                    if item.action.kind == ActionType::MoveToTrash {
+                        if let Err(error) = logged {
+                            // The move happened but its completion record did not. The intent
+                            // record still names the destination and identity; report failure so
+                            // the batch is never presented as an unqualified success.
+                            result.failed += 1;
+                            let message =
+                                format!("moved to Trash but completion record failed: {error}");
+                            result.details.push(format!("{}: {message}", item.label));
+                            progress(index, items.len(), item, "failed");
+                            continue;
+                        }
+                    } else {
+                        let _ = logged;
+                    }
                     progress(index, items.len(), item, "success");
                 }
                 Err(err_msg) => {
@@ -241,21 +311,38 @@ impl Cleaner {
         item: &CleanupItem,
         allow_manual_fallback: bool,
     ) -> Result<Option<PathBuf>, String> {
+        self.execute_item_checked(item, allow_manual_fallback, None, None)
+    }
+
+    fn execute_item_checked(
+        &self,
+        item: &CleanupItem,
+        _allow_manual_fallback: bool,
+        expected: Option<TargetIdentity>,
+        trash_destination: Option<&Path>,
+    ) -> Result<Option<PathBuf>, String> {
         require_normal_user()?;
         match item.action.kind {
             ActionType::RemovePath => {
                 let path = item.path.as_ref().ok_or("missing path")?;
-                self.remove_path(path).map_err(|e| e.to_string())?;
+                self.remove_path_checked(path, expected)
+                    .map_err(|e| e.to_string())?;
                 Ok(None)
             }
             ActionType::RemoveChildren => {
                 let path = item.path.as_ref().ok_or("missing path")?;
-                self.remove_children(path).map_err(|e| e.to_string())?;
+                self.remove_children_checked(path, expected)
+                    .map_err(|e| e.to_string())?;
                 Ok(None)
             }
             ActionType::MoveToTrash => {
                 let path = item.path.as_ref().ok_or("missing path")?;
-                let dest = self.move_to_trash(path).map_err(|e| e.to_string())?;
+                let dest = match trash_destination {
+                    Some(destination) => destination.to_path_buf(),
+                    None => unique_trash_destination(path).map_err(|e| e.to_string())?,
+                };
+                self.move_to_trash_to(path, &dest)
+                    .map_err(|e| e.to_string())?;
                 Ok(Some(dest))
             }
             ActionType::Command => {
@@ -294,29 +381,21 @@ impl Cleaner {
                 }
                 Ok(None)
             }
-            ActionType::ManualCacheFallback => {
-                if !allow_manual_fallback {
-                    return Err("manual recursive fallback requires explicit confirmation".into());
-                }
-                let path = item.path.as_ref().ok_or("missing path")?;
-                let manager = item
-                    .action
-                    .fallback_manager
-                    .as_ref()
-                    .ok_or("missing manager")?;
-                if !manual_cache_allowed(manager, path) {
-                    return Err("manual cache fallback path rejected by strict allowlist".into());
-                }
-                self.remove_manual_children(path)
-                    .map_err(|e| e.to_string())?;
-                Ok(None)
-            }
+            ActionType::ManualCacheFallback => Err(
+                "manual recursive cache fallback is not a supported operation; no scanner emits it"
+                    .into(),
+            ),
         }
     }
 
-    fn remove_path(&self, raw: &Path) -> io::Result<()> {
+    fn remove_path_checked(&self, raw: &Path, expected: Option<TargetIdentity>) -> io::Result<()> {
         let authorize = || -> Result<(), PathSafetyError> {
             let validated = self.safety.validate_deletion_path(raw)?;
+            if let Some(home) = dirs_home() {
+                if has_protected_bundle_component(&home, &validated) {
+                    return Err(PathSafetyError::ProtectedBundle(validated));
+                }
+            }
             if self.safety.allowed_roots.contains(&validated) {
                 return Err(PathSafetyError::ProtectedPath(validated));
             }
@@ -328,7 +407,7 @@ impl Cleaner {
         // tree is checked before the recursive removal starts. A file target has no descendants
         // and the check returns without walking it.
         self.require_no_protected_descendant(raw)?;
-        remove_validated_path(raw, authorize)
+        remove_validated_path_with_identity(raw, expected, authorize)
     }
 
     fn require_no_protected_descendant(&self, root: &Path) -> io::Result<()> {
@@ -338,10 +417,26 @@ impl Cleaner {
     }
 
     pub fn remove_children(&self, raw: &Path) -> io::Result<()> {
+        self.remove_children_checked(raw, None)
+    }
+
+    fn remove_children_checked(
+        &self,
+        raw: &Path,
+        expected: Option<TargetIdentity>,
+    ) -> io::Result<()> {
         let root = self
             .safety
             .validate_deletion_path(raw)
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+        if let Some(home) = dirs_home() {
+            if has_protected_bundle_component(&home, &root) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "a package or managed library is never a recursive cleanup root",
+                ));
+            }
+        }
         // Emptying the Trash wholesale would also delete items moved there after the review.
         // The Trash is emptied only through one reviewed item per entry.
         if dirs_home().is_some_and(|home| root == home.join(".Trash")) {
@@ -358,58 +453,18 @@ impl Cleaner {
         if !root.exists() {
             return Ok(());
         }
-
-        self.remove_children_from_root(&self.safety, &root)
-    }
-
-    fn remove_manual_children(&self, raw: &Path) -> io::Result<()> {
-        let custom_safety = PathSafety::new(vec![raw.to_path_buf()]);
-        let root = custom_safety
-            .validate_deletion_path(raw)
-            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
-        self.require_owned_directory(&root, "cache root", false)?;
-        self.config
-            .require_unprotected(&root)
-            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
-
-        self.remove_children_from_root(&custom_safety, &root)
-    }
-
-    fn remove_children_from_root(&self, safety: &PathSafety, root: &Path) -> io::Result<()> {
-        // Fail before the first removal when a live rule protects any descendant. Per-child
-        // checks alone miss a glob that matches only a nested path, and deleting the direct child
-        // would then remove the protected data inside it.
-        self.require_no_protected_descendant(root)?;
-        let entries = std::fs::read_dir(root)?;
-        let mut failures = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            let child = entry.path();
-            let authorize = || -> Result<(), PathSafetyError> {
-                safety.validate_deletion_path(&child)?;
-                self.config.require_unprotected(&child)?;
-                Ok(())
-            };
-            if let Err(error) = authorize() {
-                failures.push(format!("{}: {error}", child.display()));
-                continue;
-            }
-            if let Err(error) = remove_validated_path(&child, authorize) {
-                failures.push(format!("{}: {error}", child.display()));
-            }
-        }
-        if failures.is_empty() {
+        // Fail before the first removal when a live rule protects any descendant. The descriptor
+        // path below then keeps the enumeration and every child removal anchored to the opened
+        // root, so a path swapped after the open cannot redirect them.
+        self.require_no_protected_descendant(&root)?;
+        remove_children_of_directory(&root, expected, |child| {
+            self.safety.validate_deletion_path(child)?;
+            self.config.require_unprotected(child)?;
             Ok(())
-        } else {
-            Err(io::Error::other(format!(
-                "{} cache item(s) could not be removed: {}",
-                failures.len(),
-                failures.join("; ")
-            )))
-        }
+        })
     }
 
-    fn move_to_trash(&self, raw: &Path) -> io::Result<PathBuf> {
+    fn move_to_trash_to(&self, raw: &Path, destination: &Path) -> io::Result<()> {
         require_utf8_trash_target(raw)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let authorize = || -> Result<(), PathSafetyError> {
@@ -432,11 +487,8 @@ impl Cleaner {
 
         authorize().map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
         self.require_no_protected_descendant(raw)?;
-
         let _trash = user_trash_directory()?;
-        let destination = unique_trash_destination(raw)?;
-        move_to_trash_exclusive(raw, &destination, authorize)?;
-        Ok(destination)
+        move_to_trash_exclusive(raw, destination, authorize)
     }
 
     /// Move one reviewed path to the Trash and record it.
@@ -476,8 +528,6 @@ impl Cleaner {
         let estimate = estimated_bytes.unwrap_or_else(|| size_of(raw, None));
         let _trash = user_trash_directory().map_err(|error| error.to_string())?;
         let destination = unique_trash_destination(raw).map_err(|e| e.to_string())?;
-        move_to_trash_exclusive(raw, &destination, authorize).map_err(|e| e.to_string())?;
-
         let item = CleanupItem::new(
             CleanupCategory::Trash,
             raw.file_name().unwrap_or_default().to_string_lossy(),
@@ -487,6 +537,12 @@ impl Cleaner {
             "Explicitly reviewed Trash target",
             CleanupAction::move_to_trash(),
         );
+        // The intent is durable before the rename. A crash after the move still leaves the
+        // original path, destination and identity for History to verify and restore.
+        self.logger
+            .log_trash_intent(&item, &destination)
+            .map_err(|error| format!("restore intent could not be written: {error}"))?;
+        move_to_trash_exclusive(raw, &destination, authorize).map_err(|e| e.to_string())?;
 
         let operation_id = Uuid::new_v4().to_string();
         self.logger
@@ -500,7 +556,7 @@ impl Cleaner {
                 0,
                 Some("moved_to_trash_not_reclaimed"),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| format!("moved to Trash but completion record failed: {error}"))?;
 
         Ok(destination)
     }

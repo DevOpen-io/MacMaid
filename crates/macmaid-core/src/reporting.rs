@@ -183,6 +183,43 @@ impl AuditLogger {
         Ok(())
     }
 
+    /// Record the intent to move one reviewed item to the Trash.
+    ///
+    /// This is appended before the rename. It names the original path, the destination and the
+    /// source identity, so a process that dies after the rename but before the completion record
+    /// still leaves enough evidence for History to offer a verified restore. A failed intent write
+    /// refuses the move; a failed completion write must be reported as a failure, not success.
+    pub fn log_trash_intent(&self, item: &CleanupItem, destination: &Path) -> io::Result<()> {
+        self.ensure_audit_safe()
+            .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error.to_string()))?;
+        let record = OperationRecord {
+            timestamp: Utc::now().to_rfc3339(),
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            event_type: Some("trash-intent".into()),
+            category: Some(item.category.as_str().to_string()),
+            label: Some(item.label.clone()),
+            path: item
+                .path
+                .as_ref()
+                .map(|path| path.to_string_lossy().to_string()),
+            status: "pending".into(),
+            error: None,
+            trash_path: Some(destination.to_string_lossy().to_string()),
+            trash_identity: item.path.as_deref().and_then(trash_identity_of),
+            processed_estimated_bytes: item.estimated_bytes,
+            estimated_reclaimed_bytes: 0,
+            reclaim_status: Some("moved_to_trash_not_reclaimed".into()),
+            details: None,
+            freed: None,
+            failed: None,
+            skipped: None,
+            scanned_estimated_bytes: None,
+            trash_moved_estimated_bytes: None,
+            observed_free_bytes_delta: None,
+        };
+        self.append_record(&record)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn log_item(
         &self,

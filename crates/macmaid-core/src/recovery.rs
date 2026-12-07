@@ -22,25 +22,26 @@ pub struct RecoveryCenter;
 impl RecoveryCenter {
     pub fn list_restorable(limit: usize) -> Vec<RestorableItem> {
         let logger = AuditLogger::default();
-        let records = logger.read_history(limit * 3);
+        let records = logger.read_history(limit.saturating_mul(4).max(limit));
         let mut restorable = Vec::new();
+        let mut seen_trash_paths = std::collections::HashSet::new();
 
-        for record in records {
+        // Completed item records are authoritative.
+        for record in &records {
             if record.event_type.as_deref() != Some("item") || record.status != "success" {
                 continue;
             }
             if let (Some(trash_str), Some(orig_str)) = (&record.trash_path, &record.path) {
                 let trash_path = PathBuf::from(trash_str);
-                // Only the item MacMaid moved there counts: a later item that reused the same
-                // Trash name is not offered for restore to this record's original location.
                 let exists = trash_path.exists()
                     && identity_matches(record.trash_identity.as_deref(), &trash_path);
+                seen_trash_paths.insert(trash_str.clone());
                 restorable.push(RestorableItem {
-                    operation_id: record.operation_id,
-                    timestamp: record.timestamp,
+                    operation_id: record.operation_id.clone(),
+                    timestamp: record.timestamp.clone(),
                     original_path: orig_str.clone(),
                     trash_path: trash_str.clone(),
-                    label: record.label.unwrap_or_else(|| {
+                    label: record.label.clone().unwrap_or_else(|| {
                         trash_path
                             .file_name()
                             .unwrap_or_default()
@@ -51,8 +52,49 @@ impl RecoveryCenter {
                     exists_in_trash: exists,
                 });
                 if restorable.len() >= limit {
-                    break;
+                    return restorable;
                 }
+            }
+        }
+
+        // A pending intent is the crash window: the move may have completed, but the success
+        // record did not. It becomes restorable only when the destination exists and its identity
+        // still matches the identity captured before the move. A missing destination or a reused
+        // Trash name stays non-restorable.
+        for record in &records {
+            if record.event_type.as_deref() != Some("trash-intent") || record.status != "pending" {
+                continue;
+            }
+            let (Some(trash_str), Some(orig_str)) = (&record.trash_path, &record.path) else {
+                continue;
+            };
+            if seen_trash_paths.contains(trash_str) {
+                continue;
+            }
+            let trash_path = PathBuf::from(trash_str);
+            if !trash_path.exists()
+                || !identity_matches(record.trash_identity.as_deref(), &trash_path)
+            {
+                continue;
+            }
+            seen_trash_paths.insert(trash_str.clone());
+            restorable.push(RestorableItem {
+                operation_id: record.operation_id.clone(),
+                timestamp: record.timestamp.clone(),
+                original_path: orig_str.clone(),
+                trash_path: trash_str.clone(),
+                label: record.label.clone().unwrap_or_else(|| {
+                    trash_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string()
+                }),
+                bytes: record.processed_estimated_bytes,
+                exists_in_trash: true,
+            });
+            if restorable.len() >= limit {
+                break;
             }
         }
 
@@ -75,9 +117,11 @@ impl RecoveryCenter {
             .read_history(usize::MAX)
             .into_iter()
             .find(|record| {
-                record.event_type.as_deref() == Some("item")
-                    && record.status == "success"
-                    && record.trash_path.as_deref() == verified_trash.to_str()
+                let completed =
+                    record.event_type.as_deref() == Some("item") && record.status == "success";
+                let pending = record.event_type.as_deref() == Some("trash-intent")
+                    && record.status == "pending";
+                (completed || pending) && record.trash_path.as_deref() == verified_trash.to_str()
             })
             .and_then(|record| record.trash_identity);
         if !identity_matches(recorded_identity.as_deref(), &verified_trash) {

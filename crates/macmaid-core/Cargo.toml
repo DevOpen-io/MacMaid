@@ -20,6 +20,7 @@ chrono = { workspace = true }
 walkdir = { workspace = true }
 sysinfo = { workspace = true }
 plist = { workspace = true }
+unicode-normalization = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

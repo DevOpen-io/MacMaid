@@ -120,8 +120,34 @@ pub fn brew_executable() -> Option<PathBuf> {
 fn brew_executable_in(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
     candidates.into_iter().find(|candidate| {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::symlink_metadata(candidate)
-            .is_ok_and(|meta| meta.file_type().is_file() && meta.permissions().mode() & 0o111 != 0)
+        let Ok(meta) = std::fs::symlink_metadata(candidate) else {
+            return false;
+        };
+        if meta.file_type().is_file() {
+            return meta.permissions().mode() & 0o111 != 0;
+        }
+        if !meta.file_type().is_symlink() {
+            return false;
+        }
+        // Intel Homebrew installs `/usr/local/bin/brew` as a symlink into
+        // `/usr/local/Homebrew/bin/brew`. Accept a symlink only when its resolved target stays
+        // inside the same installation prefix and is still a regular executable. An arbitrary
+        // link to another directory or to a user script is still refused.
+        let Some(prefix) = candidate.parent().and_then(|bin| bin.parent()) else {
+            return false;
+        };
+        let Ok(target) = std::fs::canonicalize(candidate) else {
+            return false;
+        };
+        let Ok(prefix) = std::fs::canonicalize(prefix) else {
+            return false;
+        };
+        if !target.starts_with(prefix) {
+            return false;
+        }
+        std::fs::symlink_metadata(&target).is_ok_and(|target_meta| {
+            target_meta.file_type().is_file() && target_meta.permissions().mode() & 0o111 != 0
+        })
     })
 }
 
@@ -421,22 +447,34 @@ mod pinned_executable_tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn a_pinned_executable_is_a_regular_non_symlink_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let real = dir.path().join("brew");
+    fn a_pinned_executable_accepts_the_standard_intel_symlink_layout() {
+        let prefix = tempfile::tempdir().expect("tempdir");
+        let bin = prefix.path().join("bin");
+        let homebrew = prefix.path().join("Homebrew/bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        std::fs::create_dir_all(&homebrew).expect("homebrew bin");
+        let real = homebrew.join("brew");
         std::fs::write(&real, "#!/bin/sh\nexit 0\n").expect("write");
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        assert_eq!(brew_executable_in([real.clone()]), Some(real.clone()));
 
-        let link = dir.path().join("linked-brew");
+        let link = bin.join("brew");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
         assert_eq!(
-            brew_executable_in([link]),
-            None,
-            "a symlink is not a pinned manager"
+            brew_executable_in([link.clone()]),
+            Some(link),
+            "the standard Intel layout points within the same prefix"
         );
 
-        let plain = dir.path().join("not-executable");
+        // A link that escapes the prefix is not a manager, even if its target is executable.
+        let outside = tempfile::tempdir().expect("outside");
+        let foreign = outside.path().join("brew");
+        std::fs::write(&foreign, "#!/bin/sh\nexit 0\n").expect("foreign");
+        std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let escape = bin.join("escape");
+        std::os::unix::fs::symlink(&foreign, &escape).expect("escape symlink");
+        assert_eq!(brew_executable_in([escape]), None);
+
+        let plain = prefix.path().join("not-executable");
         std::fs::write(&plain, "data").expect("write");
         std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).expect("chmod");
         assert_eq!(brew_executable_in([plain]), None);

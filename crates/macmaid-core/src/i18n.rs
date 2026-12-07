@@ -105,6 +105,10 @@ static TRANSLATIONS_TR: std::sync::LazyLock<HashMap<&'static str, &'static str>>
             ("Update checks and opening the release page need network access, and only run when you start them.", "Güncelleme denetimleri ve sürüm sayfasını açma ağ erişimi gerektirir; yalnızca siz başlattığınızda çalışır."),
             ("No changes were made.", "Hiçbir değişiklik yapılmadı."),
             ("Operation completed.", "İşlem tamamlandı."),
+            (
+                "An operation is running. MacMaid will close when it finishes.",
+                "Bir işlem sürüyor. MacMaid işlem bittiğinde kapanacak.",
+            ),
             ("Operation completed with warnings.", "İşlem uyarılarla tamamlandı."),
             ("Failed", "Başarısız"),
             ("Skipped", "Atlandı"),

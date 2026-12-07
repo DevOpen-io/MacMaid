@@ -633,7 +633,7 @@ const NEVER_A_TARGET_SUFFIXES: &[&str] = &[
 /// is never moved on its own), or when it is itself an application, a media library, a bundle or
 /// a keychain. Other packages — a virtual machine, a disk image bundle, a Keynote file — may still
 /// be moved to the Trash as a whole when the user selects them deliberately.
-fn has_protected_bundle_component(home: &Path, path: &Path) -> bool {
+pub(crate) fn has_protected_bundle_component(home: &Path, path: &Path) -> bool {
     let Ok(rel) = path.strip_prefix(home) else {
         return false;
     };

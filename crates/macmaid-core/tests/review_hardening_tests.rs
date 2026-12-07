@@ -12,6 +12,7 @@ use macmaid_core::cleaner::Cleaner;
 use macmaid_core::container_runtimes::ContainerRuntimeInventory;
 use macmaid_core::developer::{DeveloperSection, DeveloperStorageCenter};
 use macmaid_core::duplicates::{redundant_copies, DuplicateFinder, DuplicateGroup};
+use macmaid_core::fs_ops::TargetIdentity;
 use macmaid_core::large_files::LargeOldFileScanner;
 use macmaid_core::models::{
     CleanupAction, CleanupCategory, CleanupItem, CleanupProfile, RiskLevel,
@@ -1331,5 +1332,229 @@ fn a_legacy_history_record_without_identity_is_not_restorable() {
     assert!(
         !original.exists(),
         "nothing may be restored for a legacy record"
+    );
+}
+
+#[test]
+fn a_cleaner_root_replaced_after_review_does_not_enumerate_the_replacement() {
+    const TEST_NAME: &str =
+        "a_cleaner_root_replaced_after_review_does_not_enumerate_the_replacement";
+    if !isolated_home::run_in_child(TEST_NAME) {
+        return;
+    }
+    let home = prepared_home();
+    let root = home.join("Library/Caches/com.example.identity-root");
+    write(&root.join("reviewed.bin"), b"reviewed");
+    let aside = home.join("Library/Caches/com.example.identity-root-aside");
+    let expected = TargetIdentity::of_path(&root).expect("reviewed identity");
+    let cache_item = item(
+        CleanupCategory::UserCaches,
+        Some(root.clone()),
+        RiskLevel::Safe,
+        CleanupAction::remove_children(),
+    );
+
+    fs::rename(&root, &aside).expect("move reviewed root aside");
+    write(&root.join("unreviewed.bin"), b"must survive");
+
+    let mut identities = std::collections::HashMap::new();
+    identities.insert(root.clone(), expected);
+    let result = Cleaner::default()
+        .execute_with_identities(&[cache_item], true, false, &identities, |_, _, _, _| {})
+        .expect("the batch reports a per-item failure instead of a false success");
+    assert_eq!(
+        result.failed, 1,
+        "the replaced root must be reported as failed"
+    );
+    assert!(
+        result
+            .details
+            .iter()
+            .any(|detail| detail.contains("changed before execution")),
+        "{:?}",
+        result.details
+    );
+    assert_eq!(
+        fs::read(root.join("unreviewed.bin")).expect("replacement sentinel"),
+        b"must survive",
+        "the replacement directory's contents must not be enumerated or removed"
+    );
+    assert!(
+        aside.join("reviewed.bin").is_file(),
+        "the reviewed directory must remain where it was moved"
+    );
+}
+
+#[test]
+fn a_trash_move_is_refused_when_the_restore_intent_cannot_be_written() {
+    const TEST_NAME: &str = "a_trash_move_is_refused_when_the_restore_intent_cannot_be_written";
+    if !isolated_home::run_in_child(TEST_NAME) {
+        return;
+    }
+    let home = prepared_home();
+    let victim = home.join("Documents/intent-failure.txt");
+    write(&victim, b"must not move");
+    // A regular file where the log directory should be makes ensure_audit_safe fail closed.
+    let blocker = home.join("not-a-directory");
+    write(&blocker, b"blocker");
+    let cleaner = Cleaner {
+        logger: macmaid_core::reporting::AuditLogger {
+            log_dir: blocker.join("MacMaid"),
+            log_file: blocker.join("MacMaid/operations.jsonl"),
+        },
+        ..Cleaner::default()
+    };
+
+    let error = cleaner
+        .move_analyzer_item_to_trash(&victim, None)
+        .expect_err("a move without a durable intent must be refused");
+    assert!(
+        error.contains("restore intent") || error.contains("unavailable"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&victim).expect("victim"), b"must not move");
+}
+
+#[test]
+fn a_pending_intent_after_an_interrupted_move_is_restorable_only_with_matching_identity() {
+    const TEST_NAME: &str =
+        "a_pending_intent_after_an_interrupted_move_is_restorable_only_with_matching_identity";
+    if !isolated_home::run_in_child(TEST_NAME) {
+        return;
+    }
+    use macmaid_core::recovery::RecoveryCenter;
+    use macmaid_core::reporting::AuditLogger;
+
+    let home = prepared_home();
+    fs::create_dir_all(home.join(".Trash")).expect("trash");
+    fs::create_dir_all(home.join("Documents")).expect("documents");
+    let original = home.join("Documents/interrupted.txt");
+    write(&original, b"interrupted move payload");
+    let destination = home.join(".Trash/interrupted.txt");
+    let cache_item = item(
+        CleanupCategory::Trash,
+        Some(original.clone()),
+        RiskLevel::Aggressive,
+        CleanupAction::move_to_trash(),
+    );
+    let logger = AuditLogger::default();
+    logger
+        .log_trash_intent(&cache_item, &destination)
+        .expect("intent record");
+
+    // Simulate the process dying after rename and before the success record.
+    fs::rename(&original, &destination).expect("interrupted rename");
+    let restorable = RecoveryCenter::list_restorable(10);
+    assert_eq!(restorable.len(), 1, "the pending intent must be reconciled");
+    assert!(restorable[0].exists_in_trash);
+    let restored = RecoveryCenter::restore(&destination, &original).expect("verified restore");
+    assert_eq!(restored, original);
+    assert_eq!(
+        fs::read(&original).expect("restored file"),
+        b"interrupted move payload"
+    );
+
+    // A different object that later takes the Trash name is not the recorded one.
+    fs::remove_file(&original).expect("remove restored original");
+    write(&destination, b"a different object");
+    let error = RecoveryCenter::restore(&destination, &original)
+        .expect_err("a reused Trash name must not restore");
+    assert!(error.contains("no longer the one"), "{error}");
+}
+
+#[test]
+fn a_package_bundle_inside_a_cache_root_is_not_entered() {
+    const TEST_NAME: &str = "a_package_bundle_inside_a_cache_root_is_not_entered";
+    if !isolated_home::run_in_child(TEST_NAME) {
+        return;
+    }
+    let home = prepared_home();
+    let root = home.join("Library/Caches/com.example.bundle-root");
+    write(&root.join("ordinary.bin"), b"removable");
+    write(
+        &root.join("Helper.app/Contents/payload.bin"),
+        b"protected bundle",
+    );
+
+    let item = item(
+        CleanupCategory::UserCaches,
+        Some(root.clone()),
+        RiskLevel::Safe,
+        CleanupAction::remove_children(),
+    );
+    let error = Cleaner::default()
+        .execute_item(&item, false)
+        .expect_err("a protected bundle must stop the recursive cleanup");
+    assert!(error.contains("could not be removed"), "{error}");
+    assert!(
+        root.join("Helper.app/Contents/payload.bin").is_file(),
+        "a package inside the cache root must survive"
+    );
+}
+
+#[test]
+fn a_manual_cache_fallback_is_never_supported() {
+    const TEST_NAME: &str = "a_manual_cache_fallback_is_never_supported";
+    if !isolated_home::run_in_child(TEST_NAME) {
+        return;
+    }
+    let home = prepared_home();
+    let path = home.join("Library/Caches/com.example.manual");
+    write(&path.join("data.bin"), b"must survive");
+    let action = CleanupAction {
+        kind: macmaid_core::models::ActionType::ManualCacheFallback,
+        executable: None,
+        arguments: Vec::new(),
+        dry_run_arguments: None,
+        fallback_manager: Some("brew".into()),
+    };
+    let manual = item(
+        CleanupCategory::UserCaches,
+        Some(path.clone()),
+        RiskLevel::ManualOnly,
+        action,
+    );
+    let error = Cleaner::default()
+        .execute_item(&manual, true)
+        .expect_err("the unreachable manual fallback must be refused");
+    assert!(error.contains("not a supported operation"), "{error}");
+    assert!(path.join("data.bin").is_file());
+}
+
+#[test]
+fn a_successful_trash_move_leaves_both_the_intent_and_the_completion_record() {
+    const TEST_NAME: &str =
+        "a_successful_trash_move_leaves_both_the_intent_and_the_completion_record";
+    if !isolated_home::run_in_child(TEST_NAME) {
+        return;
+    }
+    use macmaid_core::reporting::AuditLogger;
+
+    let home = prepared_home();
+    fs::create_dir_all(home.join(".Trash")).expect("trash");
+    fs::create_dir_all(home.join("Documents")).expect("documents");
+    let victim = home.join("Documents/intent-success.txt");
+    write(&victim, b"move me");
+
+    let destination = Cleaner::default()
+        .move_analyzer_item_to_trash(&victim, None)
+        .expect("a reviewed Trash move");
+    assert!(destination.is_file());
+    let history = AuditLogger::default().read_history(20);
+    assert!(
+        history.iter().any(|record| {
+            record.event_type.as_deref() == Some("trash-intent")
+                && record.trash_path.as_deref() == destination.to_str()
+                && record.trash_identity.is_some()
+        }),
+        "the recovery intent must be durable before the completed item record"
+    );
+    assert!(
+        history.iter().any(|record| {
+            record.event_type.as_deref() == Some("item")
+                && record.status == "success"
+                && record.trash_path.as_deref() == destination.to_str()
+        }),
+        "the completion record must name the same destination"
     );
 }

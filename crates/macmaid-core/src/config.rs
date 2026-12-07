@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::safety::{dirs_home, PathSafety, PathSafetyError};
 
@@ -403,7 +404,11 @@ impl ProtectionRule {
 /// dropped. Unicode normalization is not applied; a rule should be typed as the name appears.
 /// This folding only ever widens what a rule protects; it is never used to admit a path.
 fn canonical_protection_text(raw: &str) -> String {
-    let mut text = raw.to_lowercase();
+    // APFS can return composed or decomposed spellings of the same name. Both the rule and the
+    // candidate are normalized before the case fold, so a whitelist entry remains a denial for
+    // either spelling. This widening applies to protection only; allow-root matching stays exact.
+    let composed: String = raw.nfc().collect();
+    let mut text: String = composed.to_lowercase().nfc().collect();
     if let Some(rest) = text.strip_prefix("/system/volumes/data") {
         if rest.is_empty() || rest.starts_with('/') {
             text = if rest.is_empty() {
