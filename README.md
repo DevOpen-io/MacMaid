@@ -34,6 +34,29 @@ English and Turkish, in light and dark appearance.
 - **History & Recovery** — operation history and restore of items still in the Trash.
 - **Settings** — English/Turkish, light/dark, protected-path whitelist and update checks.
 
+## Screenshots
+
+Every screenshot is rendered by `crates/macmaid-gui/examples/ui_visual_capture.rs` with synthetic
+fixture data: no user folder is scanned and nothing is staged or executed.
+
+| Smart Clean (dark) | Storage Treemap |
+| --- | --- |
+| ![Smart Clean](docs/screenshots/smart-clean-dark-en.jpg) | ![Storage Treemap](docs/screenshots/treemap-dark-en.jpg) |
+
+| Safety review | App Uninstaller |
+| --- | --- |
+| ![Safety review](docs/screenshots/review-dark-en.jpg) | ![App Uninstaller](docs/screenshots/apps-dark-en.jpg) |
+
+| Developer Storage | Duplicate Finder |
+| --- | --- |
+| ![Developer Storage](docs/screenshots/developer-dark-en.jpg) | ![Duplicate Finder](docs/screenshots/duplicates-dark-en.jpg) |
+
+The same views in the light appearance and in Turkish:
+
+| Smart Clean (light) | Smart Clean (Türkçe) |
+| --- | --- |
+| ![Smart Clean light](docs/screenshots/smart-clean-light-en.jpg) | ![Smart Clean Turkish](docs/screenshots/smart-clean-dark-tr.jpg) |
+
 ## Safety
 
 - Runs as a normal user; never uses `sudo`.

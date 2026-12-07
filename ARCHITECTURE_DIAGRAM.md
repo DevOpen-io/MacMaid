@@ -55,7 +55,43 @@ Discover
 
 ## UI threading
 
-`macmaid-gui` runs filesystem scans and mutations on worker threads. One typed `WorkerMessage` channel returns results to the UI. Long-running work keeps the render loop responsive, and destructive actions are never executed on the UI thread.
+`macmaid-gui` runs filesystem scans and mutations on worker threads. One typed `WorkerMessage`
+channel returns results to the UI. Long-running work keeps the render loop responsive, and
+destructive actions are never executed on the UI thread.
+
+The channel is bounded (`WORKER_QUEUE_CAPACITY`) and the render loop drains at most
+`MAX_WORKER_MESSAGES_PER_FRAME` messages per frame, so a burst of worker output cannot turn one
+frame into unbounded work. Every scan result carries the generation that started it and every
+Storage Treemap result carries its epoch, so a superseded result is dropped instead of repainting
+or clearing a newer one.
+
+## GUI controller layout
+
+`MacMaidGuiApp` is the coordinator, not the whole application. Its modules split by responsibility:
+
+| Module | Responsibility |
+| --- | --- |
+| `app.rs` | window state, navigation, persistence hooks, frame entry point |
+| `app/messages.rs` | bounded worker queue constants, `WorkerMessage`, `TreemapUpdate` |
+| `app/workers.rs` | draining the queue and applying each result to its view state |
+| `app/scans.rs` | starting scans and refreshing the view that owns them |
+| `app/treemap.rs` | one walk at a time, epoch checks, cached-listing reuse |
+| `app/actions.rs` | routing a view action into a scan, a staged review or a setting |
+| `app/shortcuts.rs` | keyboard shortcuts, refused while a review modal is open |
+| `app/tests.rs` | regression suite for the controller's public behavior |
+
+Views under `crates/macmaid-gui/src/views/` render state and return typed actions; they never call a
+mutating core function. The destructive path always runs through `OperationService`.
+
+## Verification harnesses
+
+- `scripts/test-sandboxed.sh` runs the workspace suite inside `sandbox-exec` with a disposable
+  `HOME`/`TMPDIR`, no network and no signals outside the sandbox. It fails closed when the sandbox
+  is unavailable, and CI runs it in both the quality gate and the release workflow.
+- `crates/macmaid-core/examples/treemap_bench.rs` times the immediate listing, the measurement walk
+  and the analyzer over a disposable fixture so a performance claim has a repeatable number.
+- `crates/macmaid-gui/examples/ui_visual_capture.rs` renders populated views with fixture data and
+  writes the screenshots used in the README; it never scans the filesystem or stages an operation.
 
 ## Data layout
 
