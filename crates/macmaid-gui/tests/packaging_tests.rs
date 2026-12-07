@@ -165,7 +165,8 @@ fn quality_gate_runs_the_sandboxed_suite_and_the_declared_minimum() {
     assert!(workflow.contains("dtolnay/rust-toolchain@1.87.0"));
     assert!(workflow.contains("cargo check --workspace --all-targets --locked"));
     assert!(workflow.contains("BUILD_ARCH=universal ./scripts/build-macos-app.sh"));
-    assert!(workflow.contains("lipo \"$EXE\" -verify_arch arm64 x86_64"));
+    assert!(workflow.contains("lipo \"$EXE\" -verify_arch arm64"));
+    assert!(workflow.contains("lipo \"$EXE\" -verify_arch x86_64"));
 
     let release =
         fs::read_to_string(root().join(".github/workflows/macos-dmg.yml")).expect("workflow");
