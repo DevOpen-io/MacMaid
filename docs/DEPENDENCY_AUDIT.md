@@ -15,6 +15,10 @@ future-incompatibilities`.
 Both are patch-level updates within the already declared ranges. `cargo test --workspace
 --locked` passes with them. No egui, eframe, wgpu or winit upgrade was made.
 
+`unicode-normalization` 0.1 is the only added dependency in Phase 4.2. It is maintained, has no
+RustSec advisory, and is used only for NFC normalization on the protection (deny) side. It does not
+participate in allow-root matching.
+
 ## Remaining `cargo audit` result
 
 `cargo audit` still exits non-zero because two high-severity advisories remain in the lockfile:

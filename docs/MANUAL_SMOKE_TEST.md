@@ -79,8 +79,18 @@ The whitelisted cache must still exist even though it is a sibling cache.
 1. Open **Smart Clean** again and scan.
 2. Select the `macmaid-smoke-installer.dmg` installer row.
 3. **Review selected** → **Authorize & Execute** (this move is recoverable through the Trash).
-4. Open **History & Recovery** and find the two operations.
-5. Restore `macmaid-smoke-installer.dmg`.
+4. Verify the move before touching History:
+
+```sh
+./scripts/manual-smoke.sh verify-trash
+```
+
+Expected: `PASS: installer moved to Trash with matching content and audit identity`. It checks the
+original is gone, the Trash copy has the original SHA-256 and the JSONL has both the durable
+`trash-intent` and the destination identity.
+
+5. Open **History & Recovery** and find the two operations.
+6. Restore `macmaid-smoke-installer.dmg`.
 
 Verify:
 
@@ -88,8 +98,32 @@ Verify:
 ./scripts/manual-smoke.sh verify-restore
 ```
 
-Expected: `PASS: installer restored; sentinel unchanged`. The cache removal is permanent and has
-no restore button; the installer move does.
+Expected: `PASS: installer restored with original content; sentinel unchanged`. It compares the
+restored file with the setup hash and confirms the Trash copy is gone.
+
+The cache removal is permanent and has no restore button; the installer move does. `verify-all`
+runs the execute, trash and restore checks together after the full sequence.
+
+## Isolation limits and the stronger account procedure
+
+`HOME`/`TMPDIR` make the *review targets* disposable, but they are not a filesystem jail: the
+binary could still write elsewhere. The verifier therefore checks hashes and unexpected entries in
+the fixture, and `reset` refuses while any MacMaid process is running.
+
+For stronger isolation, use a dedicated non-administrator macOS test account:
+
+1. Create a standard (not admin) user in System Settings → Users & Groups.
+2. Log in to that account and re-run `./scripts/manual-smoke.sh setup` and `launch` from a checkout
+   owned by that account. Its real home is disposable too, so a mistake cannot reach the
+   maintainer's files.
+3. Repeat the checklist, then delete the account. Do not grant Full Disk Access, Accessibility or
+   Screen Recording to the test account.
+
+`sandbox-exec` is used for the automated headless suite. It is not used for this GUI checklist
+because the window server, accessibility and GPU services need a profile that is not verified for
+this application; claiming it would be a false isolation guarantee. The dedicated-account
+procedure is the verified fallback. **The stronger account pass is NOT VERIFIED until a maintainer
+performs it.**
 
 ## 6. Quit and clean up
 

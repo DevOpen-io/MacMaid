@@ -23,11 +23,11 @@ MacMaid enforces the following gates:
 2. Every mutation is staged as an exact review plan before execution.
 3. Review tokens are signed, plan-bound, time-limited and single-use.
 4. The token and typed operation are stored together in core; the UI cannot substitute another action.
-5. The reviewed target's `(device, inode)` is captured when the plan is staged and compared again before the first mutation, so a path renamed aside and recreated cannot substitute an unreviewed object. Targets are revalidated immediately before mutation.
+5. The reviewed target's `(device, inode, owner, type)` is captured when the plan is staged and compared again at the opened descriptor before the first mutation, so a path renamed aside and recreated cannot substitute an unreviewed object. Recursive cleanup enumerates and deletes relative to that pinned descriptor and reopens the path afterwards to detect a root renamed during the walk. Unlink/rmdir and their preceding identity lookup are still separate system calls; this narrows the replacement window but is not claimed as atomic.
 6. Symlinked ancestors and non-user-owned targets are rejected.
-7. File deletion traverses with no-follow directory descriptors.
-8. Trash moves use `renameatx_np` with `RENAME_EXCL`.
-9. Source/destination identity is verified after a move.
+7. File deletion traverses with no-follow directory descriptors; a regular file is re-measured immediately before `unlinkat`, and only `ENOENT` proves removal (EACCES is an error, never success).
+8. Trash moves use `renameatx_np` with `RENAME_EXCL`. A durable `trash-intent` record (original path, destination, identity) is appended before the rename; if the completion record fails, the operation reports failure and History can verify/restore from the intent. A cross-volume `EXDEV` is refused with an explanation and never becomes permanent deletion.
+9. Source/destination identity is verified after a move, and a pending intent is reconciled only when the destination identity still matches.
 10. Failures and skipped targets are written to the audit log.
 
 ## Protected scopes
@@ -45,7 +45,7 @@ The following are never generic deletion targets:
 - arbitrary Application Support, Preferences, Containers, credentials or system databases
 - packages and managed libraries, and anything inside them: `.app`, photo/music/TV/Aperture/iMovie libraries, `.fcpbundle`, `.logicx`, `.band`, Lightroom data, `.bundle`, `.framework`, `.plugin`, `.kext`, keychains, `.sparsebundle`, `.sparseimage`, `.backupbundle`, `.pvm`, `.vmwarevm`, `.utm`, `.vbox`, Xcode archives/projects/workspaces/playgrounds, `.rtfd`, Pages/Numbers/Keynote packages, DEVONthink and Scrivener packages, "Photo Booth Library" and "VirtualBox VMs"
 
-Protection comparisons ignore letter case (APFS is case-insensitive). Allow-root matching stays exact, so a differently cased spelling can only be refused, never admitted. An ancestor that cannot be inspected (for example a permission error) fails closed.
+Protection comparisons ignore letter case (APFS is case-insensitive) and normalize composed/decomposed Unicode spellings to NFC on both sides. This widening applies only to protection; allow-root matching stays exact, so a differently cased or normalized spelling can only be refused, never admitted. An ancestor that cannot be inspected (for example a permission error) fails closed.
 - browser cookies, sessions, history, IndexedDB, local storage, logins and other persistent site data
 - iCloud dataless placeholders and non-UTF-8 or dangling-symlink paths
 
@@ -54,8 +54,8 @@ Additional rules:
 - RemoveChildren cleanup roots must be user-owned real directories.
 - A recursive cleanup blocks mutation of the whole item before deleting anything when its preflight observes a whitelist-protected entry inside it, including a rule that matches only a nested descendant. The preflight is point-in-time: filesystem or policy changes after the walk are not covered by that guarantee.
 - Disk Analyzer never permanently deletes. Selected user items move to Trash.
-- `.app`, Photo libraries and protected Library content are not analyzer trash targets.
-- Homebrew is resolved only from `/opt/homebrew/bin/brew` and `/usr/local/bin/brew`; `PATH` is never consulted for a manager action. The Docker CLI is resolved from fixed install locations, and a symlinked runtime socket is never connected.
+- `.app`, Photo libraries and protected Library content are not analyzer trash targets. A recursive cache cleanup also refuses to enter a `.app`, `.bundle`, `.framework`, `.keychain` or managed-library component, and such a package is never a recursive root.
+- Homebrew is resolved only from `/opt/homebrew/bin/brew` and `/usr/local/bin/brew`; `PATH` is never consulted for a manager action. The standard Intel layout where `/usr/local/bin/brew` is a symlink inside `/usr/local` is accepted; a link escaping its prefix is refused. The Docker CLI is resolved from fixed install locations whose resolved target stays in an expected prefix, and a symlinked runtime socket is never connected.
 - The History reader opens the audit log with `O_NOFOLLOW` and refuses a symlinked log; the log stays user-owned and mode 0600.
 - Application removal requires proven ownership: a Homebrew cask that declares the installed `.app` artifact, an App Store bundle with its receipt, or an unmanaged user-owned bundle. A pkg-owned or unverified bundle is refused.
 - A manager-owned bundle is removed only by its manager command (`brew uninstall --cask <token>`), never by raw recursive deletion, and a failed manager command never falls back to the Trash.
