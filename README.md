@@ -72,7 +72,7 @@ The same views in the light appearance and in Turkish:
 
 - macOS 13 Ventura or newer
 - Apple Silicon or Intel: the packaged DMG / Homebrew build is universal (arm64 + x86_64)
-- Rust 1.87+ to build from source
+- Rust 1.88+ to build from source
 - Full Disk Access is optional
 
 ## Install

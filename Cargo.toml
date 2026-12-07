@@ -8,7 +8,7 @@ members = [
 [workspace.package]
 version = "0.26.0"
 edition = "2021"
-rust-version = "1.87"
+rust-version = "1.88"
 authors = ["DevOpen.io <contact@devopen.io>"]
 license = "MIT"
 repository = "https://github.com/DevOpen-io/MacMaid"

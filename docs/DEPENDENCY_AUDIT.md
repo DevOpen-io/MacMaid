@@ -71,7 +71,7 @@ static of uninhabited type
 
 Status:
 
-- The warning is emitted by the current stable compiler (1.100) and by the declared Rust 1.87
+- The warning is emitted by the current stable compiler (1.100) and by the declared Rust 1.88
   minimum. The workspace compiles and all tests pass with it.
 - `block` is deprecated by its author; the fix is in `objc2`/`block2`, which `wgpu` must adopt.
   There is no safe patch-level update: the fix arrives with a newer `wgpu`/`eframe` line.
@@ -85,3 +85,15 @@ Status:
 Do not upgrade the graphics stack to silence a warning or a Linux-only advisory. The applicable
 macOS advisories are fixed, the lockfile is committed, and the remaining items are documented with
 their exact chains so the next eframe upgrade can close them.
+
+## Minimum Rust correction (2026-12-07)
+
+The earlier `rust-version = "1.87"` claim was not actually enforceable with the committed graph:
+`plist` 1.10.3 and `time` 0.3.47 require Rust 1.88, `icu` 2.4 requires 1.88, and `uuid` 1.29
+requires 1.89. A stale local target cache masked this; the new CI job caught it.
+
+The graph was kept on current `plist`/`time`/`icu` (needed for the quick-xml security fixes), and
+`uuid` was pinned to 1.26.1 (Rust 1.85 floor). The declared minimum is now **1.88**, verified by a
+clean-target `cargo check --workspace --all-targets --locked` on 1.88.0 in CI. Returning to 1.87
+would require downgrading `plist` to 1.8 and reintroducing quick-xml 0.38, which is affected by
+RUSTSEC-2026-0194/-0195; that trade was rejected.

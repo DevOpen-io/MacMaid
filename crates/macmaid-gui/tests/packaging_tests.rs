@@ -162,7 +162,7 @@ fn releasing_requires_a_dispatch_from_main_and_a_write_capable_release_job_only(
 fn quality_gate_runs_the_sandboxed_suite_and_the_declared_minimum() {
     let workflow = fs::read_to_string(root().join(".github/workflows/ci.yml")).expect("workflow");
     assert!(workflow.contains("./scripts/test-sandboxed.sh"));
-    assert!(workflow.contains("dtolnay/rust-toolchain@1.87.0"));
+    assert!(workflow.contains("dtolnay/rust-toolchain@1.88.0"));
     assert!(workflow.contains("cargo check --workspace --all-targets --locked"));
     assert!(workflow.contains("BUILD_ARCH=universal ./scripts/build-macos-app.sh"));
     assert!(workflow.contains("lipo \"$EXE\" -verify_arch arm64"));

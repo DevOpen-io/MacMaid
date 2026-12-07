@@ -65,15 +65,15 @@ jobs:
             build/macos-app/MacMaid.app/Contents/Info.plist | grep -qx 'io.devopen.macmaid'
 
   msrv:
-    name: Minimum Rust 1.87
+    name: Minimum Rust 1.88
     runs-on: macos-15
     timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Rust 1.87
-        uses: dtolnay/rust-toolchain@1.87.0
+      - name: Setup Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88.0
 
       # The declared minimum must compile every target, including the tests, with the committed
       # lockfile. A dependency that silently raises its MSRV fails here instead of at a user.

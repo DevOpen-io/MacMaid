@@ -33,7 +33,7 @@ Completed:
 - [x] Universal (arm64 + x86_64) application bundle and DMG
 - [x] Read-only container runtime inventory in Developer Storage
 - [x] Sandboxed workspace test suite (`scripts/test-sandboxed.sh`) in CI
-- [x] Minimum Rust 1.87 check and universal-bundle build in CI
+- [x] Minimum Rust 1.88 check and universal-bundle build in CI
 
 ## Out of scope
 
