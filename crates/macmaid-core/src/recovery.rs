@@ -104,13 +104,14 @@ impl RecoveryCenter {
     }
 }
 
-/// Whether the item at `trash_path` is the one an audit record describes. Records written before
-/// identities were recorded carry none and are accepted as before.
+/// Whether the item at `trash_path` is the one an audit record describes.
+///
+/// A record without an identity cannot prove which object it describes, so it is not restorable.
+/// The old behavior accepted every such record, which let any file that later took the same Trash
+/// name be restored to the recorded original location.
 fn identity_matches(recorded: Option<&str>, trash_path: &Path) -> bool {
-    match recorded {
-        None => true,
-        Some(expected) => {
-            crate::reporting::trash_identity_of(trash_path).as_deref() == Some(expected)
-        }
-    }
+    let Some(expected) = recorded else {
+        return false;
+    };
+    crate::reporting::trash_identity_of(trash_path).as_deref() == Some(expected)
 }

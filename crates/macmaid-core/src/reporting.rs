@@ -334,3 +334,26 @@ pub fn trash_identity_of(path: &Path) -> Option<String> {
         .ok()
         .map(|meta| format!("{}:{}", meta.dev(), meta.ino()))
 }
+
+#[cfg(test)]
+mod history_reader_tests {
+    use super::AuditLogger;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_symlinked_history_log_is_never_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_dir = dir.path().join("MacMaid");
+        std::fs::create_dir(&log_dir).expect("log dir");
+        std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let foreign = dir.path().join("foreign.jsonl");
+        std::fs::write(&foreign, "{\"not\":\"a history\"}\n").expect("foreign file");
+        let log_file = log_dir.join("operations.jsonl");
+        std::os::unix::fs::symlink(&foreign, &log_file).expect("symlink log");
+        let logger = AuditLogger { log_dir, log_file };
+        assert!(
+            logger.read_history(10).is_empty(),
+            "a symlinked log is not history MacMaid wrote"
+        );
+    }
+}
