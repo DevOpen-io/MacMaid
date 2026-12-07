@@ -28,23 +28,22 @@ require_match "$VERSION" '^[0-9]+\.[0-9]+\.[0-9]+$' "Version must be MAJOR.MINOR
 require_match "$DMG_SHA256" '^[0-9a-f]{64}$' "DMG SHA-256 must be 64 lowercase hex characters."
 require_match "$REPOSITORY" '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' "Repository must be owner/name."
 
-cat <<RUBY
-cask "macmaid" do
-  version "$VERSION"
-  sha256 "$DMG_SHA256"
-
-  url "https://github.com/$REPOSITORY/releases/download/v#{version}/MacMaid-#{version}-universal.dmg"
-  name "MacMaid"
-  desc "Safe cleanup, disk analysis and application removal"
-  homepage "https://github.com/$REPOSITORY"
-
-  depends_on macos: :ventura
-
-  app "MacMaid.app"
-
-  zap trash: [
-    "~/.config/macmaid",
-    "~/Library/Logs/MacMaid",
-  ]
-end
-RUBY
+printf '%s\n' \
+  'cask "macmaid" do' \
+  "  version \"$VERSION\"" \
+  "  sha256 \"$DMG_SHA256\"" \
+  '' \
+  "  url \"https://github.com/$REPOSITORY/releases/download/v#{version}/MacMaid-#{version}-universal.dmg\"" \
+  '  name "MacMaid"' \
+  '  desc "Safe cleanup, disk analysis and application removal"' \
+  "  homepage \"https://github.com/$REPOSITORY\"" \
+  '' \
+  '  depends_on macos: :ventura' \
+  '' \
+  '  app "MacMaid.app"' \
+  '' \
+  '  zap trash: [' \
+  '    "~/.config/macmaid",' \
+  '    "~/Library/Logs/MacMaid",' \
+  '  ]' \
+  'end'

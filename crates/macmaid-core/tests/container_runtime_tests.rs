@@ -450,14 +450,17 @@ fn empty_or_garbage_docker_output_is_rejected() {
 #[test]
 fn the_system_probe_targets_the_runtime_socket_explicitly() {
     use std::os::unix::fs::PermissionsExt;
-    // Unix socket paths are limited to 104 bytes on macOS, so use a short private directory.
+    // Unix socket paths are limited to 104 bytes on macOS. sandbox-exec rejects writes outside the
+    // disposable fixture, so the socket lives in the fixture's own TMPDIR with a short name; the
+    // remaining files can use a longer temporary directory inside it.
+    let tmp = std::env::temp_dir();
+    let socket = tmp.join(format!("mmrt{}.sock", std::process::id()));
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind socket");
     let dir = tempfile::Builder::new()
         .prefix("mmrt")
-        .tempdir_in("/tmp")
-        .expect("short temp dir");
+        .tempdir_in(&tmp)
+        .expect("temp dir");
     let base = fs::canonicalize(dir.path()).expect("canonical");
-    let socket = base.join("d.sock");
-    let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind socket");
     let args_file = base.join("args");
     let cli = base.join("docker");
     fs::write(
@@ -498,6 +501,7 @@ fn the_system_probe_targets_the_runtime_socket_explicitly() {
         missing.docker_system_df(&socket, None),
         DockerQuery::CliMissing
     );
+    let _ = fs::remove_file(&socket);
 }
 
 #[test]
