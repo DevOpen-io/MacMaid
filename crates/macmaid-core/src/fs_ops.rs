@@ -491,14 +491,12 @@ impl RecursionRefusal {
                 "refusing to remove a directory that changed while it was emptied: expected {expected:?}, found {found:?}"
             ),
             Self::ReviewedTargetChanged { expected, found } => format!(
-                "reviewed target changed before execution: expected device {} inode {} owner {} {:?}, found device {} inode {} owner {} {:?}",
+                "reviewed target changed before execution: expected device {} inode {} {:?}, found device {} inode {} {:?}",
                 expected.device,
                 expected.inode,
-                expected.owner,
                 expected.kind,
                 found.device,
                 found.inode,
-                found.owner,
                 found.kind
             ),
         };
