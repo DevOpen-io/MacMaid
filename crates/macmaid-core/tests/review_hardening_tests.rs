@@ -1223,7 +1223,7 @@ fn a_reviewed_path_replaced_after_review_is_not_deleted() {
     let error = service
         .execute(staged, false)
         .expect_err("a replaced target must not be deleted");
-    assert!(error.contains("changed after review"), "{error}");
+    assert!(error.contains("changed after review"));
     assert!(
         victim.join("unreviewed.bin").is_file(),
         "the unreviewed replacement must survive"
@@ -1259,7 +1259,7 @@ fn a_reviewed_file_replaced_after_review_is_not_moved_to_trash() {
     let error = service
         .execute(staged, true)
         .expect_err("a replaced file must not be moved to the Trash");
-    assert!(error.contains("changed after review"), "{error}");
+    assert!(error.contains("changed after review"));
     assert_eq!(fs::read(&victim).expect("replacement"), b"must survive");
     assert_eq!(fs::read(&aside).expect("reviewed file"), b"reviewed");
     assert!(
