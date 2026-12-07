@@ -9,8 +9,9 @@ on:
       - 'docs/**'
   workflow_dispatch:
 
+# Only the publishing jobs need to write. Verification and build run with a read-only token.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: macos-dmg-${{ github.ref }}
@@ -128,9 +129,12 @@ jobs:
     # would break the tap.
     needs: build-dmg
     # A merge to main verifies the app and builds the DMG, but publishing a release and creating
-    # its immutable tag is an explicit act: dispatch this workflow by hand once the packaged app
-    # has passed its manual smoke test.
-    if: github.event_name == 'workflow_dispatch'
+    # its immutable tag is an explicit act: dispatch this workflow by hand from main once the
+    # packaged app has passed its manual smoke test. A dispatch from any other ref is refused, so
+    # an immutable tag can only name a commit that is on main.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
