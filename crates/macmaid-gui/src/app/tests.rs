@@ -677,3 +677,52 @@ fn stress_review_open_and_cancel_cycles() {
         );
     }
 }
+
+fn close_request_input() -> egui::RawInput {
+    let mut input = egui::RawInput::default();
+    input
+        .viewports
+        .entry(input.viewport_id)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    input
+}
+
+#[test]
+fn a_close_request_is_cancelled_while_an_operation_is_mutating_the_disk() {
+    let mut app = MacMaidGuiApp::new();
+    app.review_modal.is_executing = true;
+    let ctx = egui::Context::default();
+
+    let output = ctx.run(close_request_input(), |ctx| app.handle_close_request(ctx));
+
+    assert!(
+        app.pending_close_after_operation,
+        "the close must wait for the operation to finish"
+    );
+    assert!(
+        output.viewport_output.values().any(|viewport| viewport
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)),
+        "eframe must receive CancelClose, or the window closes mid-operation"
+    );
+}
+
+#[test]
+fn a_close_request_is_allowed_once_no_operation_is_running() {
+    let mut app = MacMaidGuiApp::new();
+    app.review_modal.is_executing = false;
+    app.active_operation_scope = None;
+    let ctx = egui::Context::default();
+
+    let output = ctx.run(close_request_input(), |ctx| app.handle_close_request(ctx));
+
+    assert!(!app.pending_close_after_operation);
+    assert!(
+        !output.viewport_output.values().any(|viewport| viewport
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)),
+        "a completed operation must not block the user's close"
+    );
+}

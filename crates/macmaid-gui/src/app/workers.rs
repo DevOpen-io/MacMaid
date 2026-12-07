@@ -374,6 +374,12 @@ impl MacMaidGuiApp {
                             }
                         }
                     }
+                    // The operation and its audit records are finalized. Honour a close request
+                    // that arrived while it was mutating the disk.
+                    if self.pending_close_after_operation {
+                        self.pending_close_after_operation = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 }
             }
         }

@@ -126,6 +126,9 @@ pub struct MacMaidGuiApp {
     /// The latest directory a navigation asked for while that worker was still exiting.
     treemap_pending: Option<PathBuf>,
     active_operation_scope: Option<String>,
+    /// A close request that arrived while a destructive operation was running. It is honoured
+    /// only after the operation worker has finalized its report and audit records.
+    pending_close_after_operation: bool,
     sidebar_disk: Option<SidebarDiskSummary>,
     disk_stats_loaded: bool,
     app_components_generation: u64,
@@ -181,6 +184,7 @@ impl MacMaidGuiApp {
             treemap_job: None,
             treemap_pending: None,
             active_operation_scope: None,
+            pending_close_after_operation: false,
             sidebar_disk: None,
             disk_stats_loaded: false,
             app_components_generation: 0,
@@ -303,8 +307,38 @@ fn operation_headline(report: &OperationReport) -> &'static str {
     }
 }
 
+impl MacMaidGuiApp {
+    /// Whether a destructive operation worker is still running.
+    ///
+    /// A modal can also be executing through an older staged operation, so both flags are read.
+    fn operation_in_progress(&self) -> bool {
+        self.review_modal.is_executing || self.active_operation_scope.is_some()
+    }
+
+    /// Defer a window close or Command-Q while an operation is mutating the disk.
+    ///
+    /// eframe turns the native close request into a viewport event. Cancelling it keeps the process
+    /// alive until `OperationFinished` has written the audit summary; the worker itself is never
+    /// interrupted. This does not protect against SIGKILL, power loss or a crash.
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|input| input.viewport().close_requested()) {
+            return;
+        }
+        if self.operation_in_progress() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_close_after_operation = true;
+            self.global_status = Some((
+                self.t("An operation is running. MacMaid will close when it finishes.")
+                    .to_string(),
+                false,
+            ));
+        }
+    }
+}
+
 impl eframe::App for MacMaidGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_close_request(ctx);
         self.poll_workers(ctx);
         // Progress is a latest-value slot, not a message queue: the visible tab takes whatever
         // its worker published most recently on this tick. A worker therefore never wakes or
