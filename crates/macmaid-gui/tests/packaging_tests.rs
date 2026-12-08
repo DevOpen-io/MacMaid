@@ -138,6 +138,41 @@ fn tap_is_validated_before_it_is_pushed() {
     assert!(validator.contains("Negative control loaded cleanly"));
 }
 
+#[test]
+fn releasing_requires_a_dispatch_from_main_and_a_write_capable_release_job_only() {
+    let workflow =
+        fs::read_to_string(root().join(".github/workflows/macos-dmg.yml")).expect("workflow");
+    let release = position(&workflow, "  release:", "release job");
+    let tap = position(&workflow, "update-homebrew-tap:", "tap job");
+
+    // Verification and build jobs must not hold a write-capable token.
+    let before_release = &workflow[..release];
+    assert!(before_release.contains("permissions:\n  contents: read"));
+    assert!(!before_release.contains("contents: write"));
+
+    // A tag may only be created for a commit on main, and the publishing job is the only one
+    // that receives write access.
+    let release_job = &workflow[release..tap];
+    assert!(release_job.contains("github.ref == 'refs/heads/main'"));
+    assert!(release_job.contains("permissions:\n      contents: write"));
+    assert!(release_job.contains("needs: build-dmg"));
+}
+
+#[test]
+fn quality_gate_runs_the_sandboxed_suite_and_the_declared_minimum() {
+    let workflow = fs::read_to_string(root().join(".github/workflows/ci.yml")).expect("workflow");
+    assert!(workflow.contains("./scripts/test-sandboxed.sh"));
+    assert!(workflow.contains("dtolnay/rust-toolchain@1.88.0"));
+    assert!(workflow.contains("cargo check --workspace --all-targets --locked"));
+    assert!(workflow.contains("BUILD_ARCH=universal ./scripts/build-macos-app.sh"));
+    assert!(workflow.contains("lipo \"$EXE\" -verify_arch arm64"));
+    assert!(workflow.contains("lipo \"$EXE\" -verify_arch x86_64"));
+
+    let release =
+        fs::read_to_string(root().join(".github/workflows/macos-dmg.yml")).expect("workflow");
+    assert!(release.contains("./scripts/test-sandboxed.sh"));
+}
+
 fn generate_cask(args: &[&str]) -> std::process::Output {
     Command::new("sh")
         .arg(root().join("scripts/generate-homebrew-cask.sh"))

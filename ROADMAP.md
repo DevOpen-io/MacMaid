@@ -20,12 +20,20 @@ removed from the product.
 ## Next engineering work
 
 - [ ] Automated UI interaction coverage for review confirm/cancel paths
-- [ ] Application icon extraction for the installed-app list
 - [ ] Menubar quick-status surface
 - [ ] First-run Full Disk Access guidance
 - [ ] Signed and notarized release build
-- [ ] Intel packaged build
+- [ ] Intel hardware smoke test of the universal DMG on Ventura
+- [ ] Container card smoke test against Docker Desktop, OrbStack, Colima and Lima
 - [ ] More localized languages
+
+Completed:
+
+- [x] Application icon extraction for the installed-app list
+- [x] Universal (arm64 + x86_64) application bundle and DMG
+- [x] Read-only container runtime inventory in Developer Storage
+- [x] Sandboxed workspace test suite (`scripts/test-sandboxed.sh`) in CI
+- [x] Minimum Rust 1.88 check and universal-bundle build in CI
 
 ## Out of scope
 

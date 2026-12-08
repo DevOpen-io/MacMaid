@@ -106,6 +106,51 @@ pub fn run_command(
     }
 }
 
+/// The only Homebrew executables MacMaid treats as the cask manager.
+///
+/// They are absolute paths on purpose: resolving `brew` through `PATH` lets an unverified script
+/// in the user's environment perform a reviewed uninstall that claims to be a manager action.
+pub const BREW_EXECUTABLES: &[&str] = &["/opt/homebrew/bin/brew", "/usr/local/bin/brew"];
+
+/// Resolve Homebrew from the fixed prefixes, refusing a symlink or a non-executable file.
+pub fn brew_executable() -> Option<PathBuf> {
+    brew_executable_in(BREW_EXECUTABLES.iter().map(PathBuf::from))
+}
+
+fn brew_executable_in(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    candidates.into_iter().find(|candidate| {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = std::fs::symlink_metadata(candidate) else {
+            return false;
+        };
+        if meta.file_type().is_file() {
+            return meta.permissions().mode() & 0o111 != 0;
+        }
+        if !meta.file_type().is_symlink() {
+            return false;
+        }
+        // Intel Homebrew installs `/usr/local/bin/brew` as a symlink into
+        // `/usr/local/Homebrew/bin/brew`. Accept a symlink only when its resolved target stays
+        // inside the same installation prefix and is still a regular executable. An arbitrary
+        // link to another directory or to a user script is still refused.
+        let Some(prefix) = candidate.parent().and_then(|bin| bin.parent()) else {
+            return false;
+        };
+        let Ok(target) = std::fs::canonicalize(candidate) else {
+            return false;
+        };
+        let Ok(prefix) = std::fs::canonicalize(prefix) else {
+            return false;
+        };
+        if !target.starts_with(prefix) {
+            return false;
+        }
+        std::fs::symlink_metadata(&target).is_ok_and(|target_meta| {
+            target_meta.file_type().is_file() && target_meta.permissions().mode() & 0o111 != 0
+        })
+    })
+}
+
 pub fn which(name: &str) -> Option<PathBuf> {
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -393,5 +438,45 @@ pub fn macos_permission_report() -> PermissionReport {
         note:
             "Capability probe only; macOS does not expose a definitive Full Disk Access query API."
                 .into(),
+    }
+}
+
+#[cfg(test)]
+mod pinned_executable_tests {
+    use super::brew_executable_in;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_pinned_executable_accepts_the_standard_intel_symlink_layout() {
+        let prefix = tempfile::tempdir().expect("tempdir");
+        let bin = prefix.path().join("bin");
+        let homebrew = prefix.path().join("Homebrew/bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        std::fs::create_dir_all(&homebrew).expect("homebrew bin");
+        let real = homebrew.join("brew");
+        std::fs::write(&real, "#!/bin/sh\nexit 0\n").expect("write");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let link = bin.join("brew");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert_eq!(
+            brew_executable_in([link.clone()]),
+            Some(link),
+            "the standard Intel layout points within the same prefix"
+        );
+
+        // A link that escapes the prefix is not a manager, even if its target is executable.
+        let outside = tempfile::tempdir().expect("outside");
+        let foreign = outside.path().join("brew");
+        std::fs::write(&foreign, "#!/bin/sh\nexit 0\n").expect("foreign");
+        std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let escape = bin.join("escape");
+        std::os::unix::fs::symlink(&foreign, &escape).expect("escape symlink");
+        assert_eq!(brew_executable_in([escape]), None);
+
+        let plain = prefix.path().join("not-executable");
+        std::fs::write(&plain, "data").expect("write");
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert_eq!(brew_executable_in([plain]), None);
     }
 }

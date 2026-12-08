@@ -299,8 +299,22 @@ impl DeveloperStorageCenter {
     }
 
     pub fn clean_section(section: &DeveloperSection, cleaner: &Cleaner) -> Result<u64, String> {
+        Self::clean_section_with_identity(section, cleaner, None)
+    }
+
+    /// Clean a reviewed developer section while binding the opened root to the reviewed identity.
+    pub fn clean_section_with_identity(
+        section: &DeveloperSection,
+        cleaner: &Cleaner,
+        expected: Option<crate::fs_ops::TargetIdentity>,
+    ) -> Result<u64, String> {
         let item = Self::reviewed_item(section)?;
-        let result = cleaner.execute(&[item], true, false, |_, _, _, _| {})?;
+        let mut identities = std::collections::HashMap::new();
+        if let (Some(path), Some(identity)) = (item.path.clone(), expected) {
+            identities.insert(path, identity);
+        }
+        let result =
+            cleaner.execute_with_identities(&[item], true, false, &identities, |_, _, _, _| {})?;
         if result.failed > 0 {
             return Err(result
                 .details

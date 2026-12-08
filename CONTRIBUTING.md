@@ -100,7 +100,12 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ./scripts/build-macos-app.sh
+./scripts/test-sandboxed.sh
 ```
+
+The sandboxed suite runs the same tests with network and write isolation and fails closed if
+`sandbox-exec` is unavailable. CI runs it in the quality gate and the release workflow, so a test
+that needs an escape from its disposable `HOME`/`TMPDIR` fails before merge.
 
 For packaging changes:
 

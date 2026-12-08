@@ -17,10 +17,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   desktop-quality:
     name: Desktop Quality Gate
     runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -34,10 +39,17 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy Lint
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Workspace Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+
+      # Destructive tests run inside sandbox-exec with a disposable HOME/TMPDIR. The harness
+      # fails closed when the sandbox is unavailable, so an unisolated run can never hide here.
+      - name: Sandboxed Tests
+        run: |
+          chmod +x scripts/test-sandboxed.sh
+          ./scripts/test-sandboxed.sh
 
       - name: Build macOS Application Bundle
         run: |
@@ -51,3 +63,48 @@ jobs:
           file build/macos-app/MacMaid.app/Contents/MacOS/MacMaid
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
             build/macos-app/MacMaid.app/Contents/Info.plist | grep -qx 'io.devopen.macmaid'
+
+  msrv:
+    name: Minimum Rust 1.88
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88.0
+
+      # The declared minimum must compile every target, including the tests, with the committed
+      # lockfile. A dependency that silently raises its MSRV fails here instead of at a user.
+      - name: Check workspace at the minimum version
+        run: cargo check --workspace --all-targets --locked
+
+  universal-bundle:
+    name: Universal macOS Bundle
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Build universal bundle
+        run: |
+          chmod +x scripts/build-macos-app.sh
+          BUILD_ARCH=universal ./scripts/build-macos-app.sh
+
+      - name: Verify both slices
+        run: |
+          EXE=build/macos-app/MacMaid.app/Contents/MacOS/MacMaid
+          lipo -archs "$EXE"
+          # One architecture per call: some lipo builds reject a multi-arch -verify_arch.
+          lipo "$EXE" -verify_arch arm64
+          lipo "$EXE" -verify_arch x86_64
+          vtool -arch arm64 -show-build "$EXE" | grep -E '^ +minos 13\.0$'
+          vtool -arch x86_64 -show-build "$EXE" | grep -E '^ +minos 13\.0$'
+          codesign --verify --strict build/macos-app/MacMaid.app

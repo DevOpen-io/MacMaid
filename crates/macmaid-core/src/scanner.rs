@@ -11,7 +11,7 @@ use crate::models::{
     CleanupAction, CleanupCategory, CleanupItem, CleanupProfile, RiskLevel, ScanResult,
 };
 use crate::safety::{dirs_home, PathSafety};
-use crate::system::{size_of, which};
+use crate::system::{brew_executable, size_of};
 
 const MIN_CACHE_BYTES: u64 = 1024;
 const MIN_LOG_BYTES: u64 = 512 * 1024;
@@ -21,7 +21,7 @@ const MIN_LOG_BYTES: u64 = 512 * 1024;
 pub const TEMP_MIN_AGE: Duration = Duration::from_secs(3 * 86400);
 
 /// The only Homebrew executables Smart Clean may run, and only as `brew cleanup`.
-pub const BREW_EXECUTABLES: &[&str] = &["/opt/homebrew/bin/brew", "/usr/local/bin/brew"];
+pub use crate::system::BREW_EXECUTABLES;
 
 /// `~/Library/Caches` children the generic user-cache sweep never offers.
 ///
@@ -473,7 +473,7 @@ impl Scanner {
             ));
         }
 
-        if let Some(brew) = which("brew").filter(|brew| {
+        if let Some(brew) = brew_executable().filter(|brew| {
             validate_brew_cleanup_command(&brew.to_string_lossy(), &["cleanup".to_string()]).is_ok()
         }) {
             items.push(CleanupItem::new(

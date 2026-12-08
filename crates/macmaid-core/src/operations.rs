@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use crate::apps::{AppComponent, AppOwnership, ApplicationManager, InstalledApplication};
@@ -6,6 +7,7 @@ use crate::browser_storage::BrowserStorageInspector;
 use crate::cleaner::{reject_trash_emptying_with_trash_moves, require_normal_user, Cleaner};
 use crate::developer::{DeveloperSection, DeveloperStorageCenter};
 use crate::duplicates::{verify_duplicate_selection, DuplicateCheck, DuplicateGroup};
+use crate::fs_ops::TargetIdentity;
 use crate::memory::{MemoryService, ProcessInfo};
 use crate::models::{
     ActionType, CleanupAction, CleanupCategory, CleanupItem, OperationResult, RiskLevel,
@@ -75,6 +77,8 @@ pub struct StagedOperation {
     plan: ReviewPlan,
     token: String,
     kind: OperationKind,
+    /// Paths whose `(device, inode)` was captured when the plan and token were issued.
+    identities: Vec<(PathBuf, TargetIdentity)>,
 }
 
 impl StagedOperation {
@@ -399,8 +403,91 @@ impl OperationService {
         if plan.items.is_empty() {
             return Err("The reviewed operation has no items".into());
         }
+        let identities = Self::capture_identities(&kind)?;
         let token = AUTHORIZATION_MANAGER.issue_token(&plan.scope, &plan);
-        Ok(StagedOperation { plan, token, kind })
+        Ok(StagedOperation {
+            plan,
+            token,
+            kind,
+            identities,
+        })
+    }
+
+    /// Capture the identity of every path a staged action would touch.
+    ///
+    /// A path that already disappeared is not recorded: the per-item revalidation reports it as a
+    /// failure. Any other metadata error fails staging, because an unverifiable target cannot be
+    /// reviewed safely.
+    fn capture_identities(kind: &OperationKind) -> Result<Vec<(PathBuf, TargetIdentity)>, String> {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        match kind {
+            OperationKind::Cleanup(items) | OperationKind::BrowserCaches { items } => {
+                paths.extend(items.iter().filter_map(|item| item.path.clone()));
+            }
+            OperationKind::Purge(artifacts) => {
+                paths.extend(
+                    artifacts
+                        .iter()
+                        .map(|artifact| PathBuf::from(&artifact.path)),
+                );
+            }
+            OperationKind::Developer(section) => {
+                if let Some(path) = &section.path {
+                    paths.push(PathBuf::from(path));
+                }
+            }
+            OperationKind::Trash { paths: targets, .. } => paths.extend(targets.iter().cloned()),
+            OperationKind::Restore { trash_path, .. } => paths.push(trash_path.clone()),
+            OperationKind::Apps { app, components } => {
+                paths.push(PathBuf::from(&app.path));
+                paths.extend(
+                    components
+                        .iter()
+                        .map(|component| PathBuf::from(&component.path)),
+                );
+            }
+            OperationKind::Process { .. } | OperationKind::Snapshots { .. } => {}
+        }
+
+        let mut identities = Vec::with_capacity(paths.len());
+        for path in paths {
+            match TargetIdentity::of_path(&path) {
+                Ok(identity) => identities.push((path, identity)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "Reviewed target cannot be verified: {}: {error}",
+                        path.display()
+                    ))
+                }
+            }
+        }
+        Ok(identities)
+    }
+
+    fn verify_staged_identities(identities: &[(PathBuf, TargetIdentity)]) -> Result<(), String> {
+        for (path, expected) in identities {
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    if meta.dev() != expected.device || meta.ino() != expected.inode {
+                        return Err(format!(
+                            "Reviewed target changed after review: {}",
+                            path.display()
+                        ));
+                    }
+                }
+                // A vanished target is not a different object; the per-item revalidation will
+                // report it and the other reviewed items can still run.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!(
+                        "Reviewed target cannot be verified: {}: {error}",
+                        path.display()
+                    ))
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn execute(
@@ -409,31 +496,38 @@ impl OperationService {
         extra_opt_in: bool,
     ) -> Result<OperationReport, String> {
         require_normal_user()?;
+        let StagedOperation {
+            plan,
+            token,
+            kind,
+            identities,
+        } = staged;
         AUTHORIZATION_MANAGER
-            .validate_and_consume(
-                &staged.plan.scope,
-                &staged.token,
-                &staged.plan,
-                extra_opt_in,
-            )
+            .validate_and_consume(&plan.scope, &token, &plan, extra_opt_in)
             .map_err(|error| error.to_string())?;
+        // The token proves the plan is the one the user reviewed; this proves the objects at its
+        // paths are still the reviewed objects. A name that was moved aside and recreated between
+        // review and execution is refused before the first mutation.
+        Self::verify_staged_identities(&identities)?;
+        let identities: std::collections::HashMap<PathBuf, TargetIdentity> =
+            identities.into_iter().collect();
 
         let operation_id = uuid::Uuid::new_v4().to_string();
         let clean_already_logs_summary = matches!(
-            &staged.kind,
+            &kind,
             OperationKind::Cleanup(_)
                 | OperationKind::Developer(_)
                 | OperationKind::BrowserCaches { .. }
                 | OperationKind::Snapshots { .. }
         );
         let mut report = OperationReport {
-            scope: staged.plan.scope.clone(),
-            title: staged.plan.title.clone(),
+            scope: plan.scope.clone(),
+            title: plan.title.clone(),
             ..OperationReport::default()
         };
 
         let execution: Result<(), String> = (|| {
-            match staged.kind {
+            match kind {
                 OperationKind::Cleanup(items) => {
                     // Every item is checked again against what its scanner would offer now; an
                     // item that no longer qualifies is reported as failed and never executed.
@@ -471,10 +565,15 @@ impl OperationService {
                     let result = if nothing_ran {
                         crate::models::OperationResult::default()
                     } else {
-                        self.cleaner
-                            .execute(&current, true, extra_opt_in, |_, _, _, _| {})?
+                        self.cleaner.execute_with_identities(
+                            &current,
+                            true,
+                            extra_opt_in,
+                            &identities,
+                            |_, _, _, _| {},
+                        )?
                     };
-                    report = report_from_clean_result(staged.plan.title, result);
+                    report = report_from_clean_result(plan.title.clone(), result);
                     report.failed += refused.len();
                     report.details.extend(refused);
                     report.scope = "clean".into();
@@ -504,7 +603,16 @@ impl OperationService {
                     }
                 }
                 OperationKind::Developer(section) => {
-                    let reclaimed = DeveloperStorageCenter::clean_section(&section, &self.cleaner)?;
+                    let expected = section
+                        .path
+                        .as_ref()
+                        .and_then(|path| identities.get(&PathBuf::from(path)))
+                        .copied();
+                    let reclaimed = DeveloperStorageCenter::clean_section_with_identity(
+                        &section,
+                        &self.cleaner,
+                        expected,
+                    )?;
                     report.processed_bytes = reclaimed;
                     report.reclaimed_bytes = reclaimed;
                 }
@@ -621,10 +729,14 @@ impl OperationService {
                         item.path = Some(verified);
                         verified_items.push(item);
                     }
-                    let result =
-                        self.cleaner
-                            .execute(&verified_items, true, false, |_, _, _, _| {})?;
-                    report = report_from_clean_result(staged.plan.title, result);
+                    let result = self.cleaner.execute_with_identities(
+                        &verified_items,
+                        true,
+                        false,
+                        &identities,
+                        |_, _, _, _| {},
+                    )?;
+                    report = report_from_clean_result(plan.title.clone(), result);
                     report.scope = "browser".into();
                 }
             }
@@ -670,7 +782,7 @@ fn execute_application_uninstall(
             if !crate::apps::valid_cask_token(token) {
                 return Err("invalid Homebrew cask token; nothing was removed".into());
             }
-            let brew = crate::system::which("brew").ok_or_else(|| {
+            let brew = crate::system::brew_executable().ok_or_else(|| {
                 "Homebrew is no longer available; nothing was removed".to_string()
             })?;
             let result = crate::system::run_command(

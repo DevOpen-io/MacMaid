@@ -2,11 +2,12 @@ use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::RawFd;
 use std::path::{Component, Path, PathBuf};
 
 use crate::cancellation::CancellationToken;
-use crate::safety::{dirs_home, PathSafetyError};
+use crate::safety::{dirs_home, is_protected_package_name, PathSafetyError};
 use crate::system::allocated_or_length;
 
 pub struct DirFdGuard(RawFd);
@@ -119,6 +120,32 @@ pub struct AnchoredEntry {
     pub inode: u64,
     /// Allocated bytes when the filesystem reports them, otherwise the entry length.
     pub bytes: u64,
+}
+
+/// The identity a review captured for one path.
+///
+/// It is deliberately small and public: staging stores it in the operation, and the deletion
+/// boundary compares the opened descriptor or looked-up name against it before any mutation. It is
+/// not a claim that an unlink is atomic; it is the object the user reviewed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetIdentity {
+    pub device: u64,
+    pub inode: u64,
+    pub owner: u32,
+    pub kind: AnchoredEntryKind,
+}
+
+impl TargetIdentity {
+    /// Read the identity of an existing path without following a final symbolic link.
+    pub fn of_path(path: &Path) -> io::Result<Self> {
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            owner: meta.uid(),
+            kind: file_kind(meta.mode() as u16),
+        })
+    }
 }
 
 /// Metadata of one name or one open descriptor, reduced to the identity a caller checks.
@@ -441,6 +468,11 @@ enum RecursionRefusal {
         expected: EntryIdentity,
         found: EntryIdentity,
     },
+    /// The opened object is not the object the review captured for this path.
+    ReviewedTargetChanged {
+        expected: TargetIdentity,
+        found: EntryIdentity,
+    },
 }
 
 impl RecursionRefusal {
@@ -457,6 +489,15 @@ impl RecursionRefusal {
             ),
             Self::DirectoryNameChanged { expected, found } => format!(
                 "refusing to remove a directory that changed while it was emptied: expected {expected:?}, found {found:?}"
+            ),
+            Self::ReviewedTargetChanged { expected, found } => format!(
+                "reviewed target changed before execution: expected device {} inode {} {:?}, found device {} inode {} {:?}",
+                expected.device,
+                expected.inode,
+                expected.kind,
+                found.device,
+                found.inode,
+                found.kind
             ),
         };
         io::Error::new(io::ErrorKind::PermissionDenied, message)
@@ -485,6 +526,10 @@ mod simulated_metadata {
         RootDevice,
         /// The opened directory descriptor measured against the identity taken before the open.
         OpenedDirectory,
+        /// The regular file rechecked immediately before its unlink.
+        FileIdentity,
+        /// The post-condition lookup answers EACCES instead of ENOENT.
+        PostConditionPermissionDenied,
     }
 
     thread_local! {
@@ -530,6 +575,28 @@ mod simulated_metadata {
             _ => identity,
         }
     }
+
+    /// The file identity rechecked immediately before an unlink.
+    pub fn file_identity(identity: EntryIdentity) -> EntryIdentity {
+        match ARMED.with(Cell::get) {
+            Some(Comparison::FileIdentity) => EntryIdentity {
+                inode: identity.inode.wrapping_add(1),
+                ..identity
+            },
+            _ => identity,
+        }
+    }
+
+    /// A post-condition lookup a test asks to answer with permission denied. The unlink already
+    /// happened, so the operation must report an unverifiable removal, not success.
+    pub fn post_condition_error() -> Option<std::io::Error> {
+        match ARMED.with(Cell::get) {
+            Some(Comparison::PostConditionPermissionDenied) => {
+                Some(std::io::Error::from_raw_os_error(libc::EACCES))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Refuse a root target that is not on the device of the directory that pins it.
@@ -564,6 +631,55 @@ fn require_opened_directory(
     Ok(())
 }
 
+/// Refuse a path whose opened object is not the one the review captured.
+///
+/// The check runs against the object actually reached through the pinned parent descriptor, after
+/// any path resolution is complete, so a path swapped between review and execution is refused
+/// before the first mutation through that descriptor.
+fn require_reviewed_target(
+    expected: Option<TargetIdentity>,
+    found: EntryIdentity,
+) -> Result<(), RecursionRefusal> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    if expected.device != found.device
+        || expected.inode != found.inode
+        || expected.owner != found.owner
+        || expected.kind != found.kind
+    {
+        return Err(RecursionRefusal::ReviewedTargetChanged { expected, found });
+    }
+    Ok(())
+}
+
+/// Verify a name is gone. Only `ENOENT` proves removal; any other error, notably EACCES, is an
+/// unverifiable result and must never be reported as a successful deletion.
+fn verify_name_absent(parent_fd: RawFd, name: &CStr) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(error) = simulated_metadata::post_condition_error() {
+        return Err(error);
+    }
+    let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
+    let res = unsafe {
+        libc::fstatat(
+            parent_fd,
+            name.as_ptr(),
+            &mut stat_buf,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if res == 0 {
+        return Err(io::Error::other("target still exists after deletion"));
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ENOENT) {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
 /// Refuse to remove a name that stopped naming the directory that was measured.
 ///
 /// The recheck and the removal are two separate system calls, so this narrows the window in which
@@ -592,6 +708,23 @@ pub fn remove_validated_path<F>(path: &Path, authorize: F) -> io::Result<()>
 where
     F: Fn() -> Result<(), PathSafetyError>,
 {
+    remove_validated_path_with_identity(path, None, authorize)
+}
+
+/// Delete one reviewed path, refusing an object that is not the identity the review captured.
+///
+/// The parent is pinned first, then the name is looked up inside that descriptor and compared with
+/// `expected`. Only after that comparison does the removal begin. The recheck and the unlink are
+/// still two system calls, so this narrows the replacement window but does not make unlink atomic;
+/// see [`remove_validated_path`] for the recursive guarantees.
+pub fn remove_validated_path_with_identity<F>(
+    path: &Path,
+    expected: Option<TargetIdentity>,
+    authorize: F,
+) -> io::Result<()>
+where
+    F: Fn() -> Result<(), PathSafetyError>,
+{
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
@@ -606,24 +739,12 @@ where
 
     authorize().map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
 
-    let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
-    let res = unsafe {
-        libc::fstatat(
-            dir_fd,
-            c_name.as_ptr(),
-            &mut stat_buf,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
+    let target = match EntryIdentity::at(dir_fd, &c_name) {
+        Ok(target) => target,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
     };
-    if res != 0 {
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::NotFound {
-            return Ok(());
-        }
-        return Err(err);
-    }
-
-    let target = EntryIdentity::of(&stat_buf);
+    require_reviewed_target(expected, target).map_err(RecursionRefusal::into_io_error)?;
     let uid = unsafe { libc::getuid() };
     if target.owner != uid {
         return Err(io::Error::new(
@@ -649,26 +770,155 @@ where
             return Err(io::Error::last_os_error());
         }
     } else {
+        // Re-measure immediately before the unlink. This is not an atomic name-conditional unlink:
+        // a replacement in the gap can still win, but an already visible replacement is refused.
+        let rechecked = EntryIdentity::at(dir_fd, &c_name)?;
+        #[cfg(test)]
+        let rechecked = simulated_metadata::file_identity(rechecked);
+        require_name_unchanged(target, rechecked).map_err(RecursionRefusal::into_io_error)?;
         let unlink_res = unsafe { libc::unlinkat(dir_fd, c_name.as_ptr(), 0) };
         if unlink_res != 0 {
             return Err(io::Error::last_os_error());
         }
     }
 
-    // Verify post-condition
-    let verify_res = unsafe {
-        libc::fstatat(
-            dir_fd,
-            c_name.as_ptr(),
-            &mut stat_buf,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if verify_res == 0 {
-        return Err(io::Error::other("target still exists after deletion"));
+    verify_name_absent(dir_fd, &c_name)
+}
+
+/// Remove every immediate child of `path` through one pinned directory descriptor.
+///
+/// The descriptor is opened and compared with `expected` (the object the review captured) before
+/// the directory is read. Enumeration and every child removal then happen relative to that
+/// descriptor, so renaming the path aside after the open can no longer redirect the operation to
+/// a replacement directory. Each child is still authorized by its path for the whitelist policy,
+/// ownership and device checks; failures are collected so a concurrent change after the first
+/// removal is reported as a partial failure instead of a false success.
+///
+/// A rename between the staging check and the open is refused by the identity comparison. A swap
+/// after the open is not: the pinned descriptor intentionally keeps describing the object the user
+/// reviewed. This is not a claim of atomic path replacement immunity.
+pub fn remove_children_of_directory<F>(
+    path: &Path,
+    expected: Option<TargetIdentity>,
+    mut authorize: F,
+) -> io::Result<()>
+where
+    F: FnMut(&Path) -> Result<(), PathSafetyError>,
+{
+    let root_guard = directory_fd(path)?;
+    let root_identity = EntryIdentity::of_descriptor(root_guard.fd())?;
+    require_reviewed_target(expected, root_identity).map_err(RecursionRefusal::into_io_error)?;
+    let uid = unsafe { libc::getuid() };
+    if root_identity.kind != AnchoredEntryKind::Directory || root_identity.owner != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cleanup root is not a directory owned by the current user",
+        ));
     }
 
-    Ok(())
+    let dup_fd = duplicate_for_stream(root_guard.fd())?;
+    let dir_stream = unsafe { libc::fdopendir(dup_fd) };
+    if dir_stream.is_null() {
+        let error = io::Error::last_os_error();
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return Err(error);
+    }
+    let stream_guard = DirStreamGuard(dir_stream);
+    let mut failures = Vec::new();
+
+    while let Some(name_bytes) = next_entry_name(stream_guard.0)? {
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let name = OsStr::from_bytes(&name_bytes);
+        let d_name = c_child_name(name)?;
+        let child = path.join(name);
+        if let Err(error) = authorize(&child) {
+            failures.push(format!("{}: {error}", child.display()));
+            continue;
+        }
+        let entry = match EntryIdentity::at(root_guard.fd(), &d_name) {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                failures.push(format!("{}: {error}", child.display()));
+                continue;
+            }
+        };
+        if entry.owner != uid {
+            failures.push(format!(
+                "{}: nested entry is not owned by the current user",
+                child.display()
+            ));
+            continue;
+        }
+        if entry.device != root_identity.device {
+            failures.push(format!(
+                "{}: refusing to cross a filesystem boundary",
+                child.display()
+            ));
+            continue;
+        }
+        if entry.kind == AnchoredEntryKind::Directory
+            && is_protected_package_name(&name.to_string_lossy())
+        {
+            failures.push(format!(
+                "{}: refusing to enter a package or managed library",
+                child.display()
+            ));
+            continue;
+        }
+        if let Err(error) = remove_entry_in_dir(root_guard.fd(), &d_name, entry) {
+            failures.push(format!("{}: {error}", child.display()));
+        }
+    }
+
+    // Reopening the path after the walk detects a root renamed aside while its contents were
+    // removed. The contents that were deleted belong to the pinned reviewed object; this only
+    // prevents reporting success for a path that no longer names it.
+    let reopened = directory_fd(path)?;
+    let after = EntryIdentity::of_descriptor(reopened.fd())?;
+    if after != root_identity {
+        return Err(RecursionRefusal::OpenedDirectoryChanged {
+            expected: root_identity,
+            opened: after,
+        }
+        .into_io_error());
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "{} cache item(s) could not be removed: {}",
+            failures.len(),
+            failures.join("; ")
+        )))
+    }
+}
+
+/// Remove one measured name inside a pinned parent descriptor. Used by both the standalone and the
+/// recursive paths so the identity and post-condition checks exist in exactly one place.
+fn remove_entry_in_dir(parent_fd: RawFd, name: &CStr, entry: EntryIdentity) -> io::Result<()> {
+    if entry.kind == AnchoredEntryKind::Directory {
+        remove_dir_contents_fd(parent_fd, name, entry)?;
+        let rechecked = EntryIdentity::at(parent_fd, name)?;
+        require_name_unchanged(entry, rechecked).map_err(RecursionRefusal::into_io_error)?;
+        if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    } else {
+        let rechecked = EntryIdentity::at(parent_fd, name)?;
+        #[cfg(test)]
+        let rechecked = simulated_metadata::file_identity(rechecked);
+        require_name_unchanged(entry, rechecked).map_err(RecursionRefusal::into_io_error)?;
+        if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    verify_name_absent(parent_fd, name)
 }
 
 /// Remove the contents of the directory `dir_name` inside `parent_fd`.
@@ -676,8 +926,7 @@ where
 /// `expected` is the identity that was measured for that name before this call. The descriptor
 /// opened here is compared with it before the first child is removed, so a name that now resolves
 /// to a different directory — another inode, owner or device, notably a mount point below the
-/// reviewed root — fails closed instead of being emptied. A nested directory is removed only after
-/// its name is measured again and still names the directory whose contents were just removed.
+/// reviewed root — fails closed instead of being emptied.
 fn remove_dir_contents_fd(
     parent_fd: RawFd,
     dir_name: &CStr,
@@ -735,20 +984,7 @@ fn remove_dir_contents_fd(
             ));
         }
 
-        if entry.kind == AnchoredEntryKind::Directory {
-            remove_dir_contents_fd(child_guard.fd(), &d_name, entry)?;
-
-            // Measure the name again immediately before removing it, so a directory swapped for
-            // another one while it was emptied is refused rather than removed.
-            let rechecked = EntryIdentity::at(child_guard.fd(), &d_name)?;
-            require_name_unchanged(entry, rechecked).map_err(RecursionRefusal::into_io_error)?;
-            if unsafe { libc::unlinkat(child_guard.fd(), d_name.as_ptr(), libc::AT_REMOVEDIR) } != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-        } else if unsafe { libc::unlinkat(child_guard.fd(), d_name.as_ptr(), 0) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        remove_entry_in_dir(child_guard.fd(), &d_name, entry)?;
     }
 
     Ok(())
@@ -831,7 +1067,11 @@ where
         )
     };
     if rename_res != 0 {
-        return Err(io::Error::last_os_error());
+        return Err(describe_trash_rename_error(
+            path,
+            destination,
+            io::Error::last_os_error(),
+        ));
     }
 
     let mut moved_stat: libc::stat = unsafe { std::mem::zeroed() };
@@ -981,6 +1221,24 @@ where
     }
 
     Ok(())
+}
+
+/// Explain a cross-volume Trash move instead of falling back to permanent deletion.
+///
+/// macOS keeps the Trash of a non-boot volume in that volume's `.Trashes`; MacMaid only moves to
+/// the home Trash, so `EXDEV` is a refusal with an actionable message, never a silent deletion.
+fn describe_trash_rename_error(path: &Path, destination: &Path, error: io::Error) -> io::Error {
+    if error.raw_os_error() == Some(libc::EXDEV) {
+        return io::Error::new(
+            io::ErrorKind::CrossesDevices,
+            format!(
+                "cannot move {} to {} across volumes; MacMaid never deletes permanently instead",
+                path.display(),
+                destination.display()
+            ),
+        );
+    }
+    error
 }
 
 pub fn unique_trash_destination(path: &Path) -> io::Result<PathBuf> {
@@ -1374,6 +1632,81 @@ mod deletion_fixture_tests {
         assert!(
             directory.open_child(OsStr::new("child")).is_ok(),
             "one normal basename still names the child"
+        );
+    }
+}
+
+#[cfg(test)]
+mod identity_boundary_tests {
+    use super::fixtures;
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_simulated_file_replacement_before_unlink_is_refused() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let root = fixtures::anchored_root(&fixture);
+        let target = root.join("Cache");
+        fs::create_dir_all(&target).expect("fixture directory");
+        fs::write(target.join("data.bin"), vec![0x44u8; 4096]).expect("fixture file");
+
+        let error = simulated_metadata::with_simulated(
+            simulated_metadata::Comparison::FileIdentity,
+            || remove_validated_path(&target, || Ok(())),
+        )
+        .expect_err("a file whose identity changed before unlink must be refused");
+
+        assert!(
+            error.to_string().contains("changed while it was emptied")
+                || error.to_string().contains("changed after it was measured"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read(target.join("data.bin")).expect("file must survive"),
+            vec![0x44u8; 4096],
+            "the recheck must run before the unlink"
+        );
+    }
+
+    #[test]
+    fn a_permission_denied_post_condition_is_not_reported_as_success() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let root = fixtures::anchored_root(&fixture);
+        let target = root.join("data.bin");
+        fs::write(&target, b"reviewed").expect("fixture file");
+
+        let error = simulated_metadata::with_simulated(
+            simulated_metadata::Comparison::PostConditionPermissionDenied,
+            || remove_validated_path(&target, || Ok(())),
+        )
+        .expect_err("an unverifiable post-condition must not be success");
+
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::PermissionDenied,
+            "only ENOENT proves removal; EACCES is an unverifiable result: {error}"
+        );
+        assert!(!target.exists(), "the unlink itself still happened");
+    }
+}
+
+#[cfg(test)]
+mod trash_error_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn a_cross_volume_trash_move_explains_the_refusal_instead_of_deleting() {
+        let error = describe_trash_rename_error(
+            Path::new("/Volumes/External/reviewed.bin"),
+            Path::new("/Users/tester/.Trash/reviewed.bin"),
+            io::Error::from_raw_os_error(libc::EXDEV),
+        );
+        assert_eq!(error.kind(), io::ErrorKind::CrossesDevices);
+        assert!(error.to_string().contains("across volumes"), "{error}");
+        assert!(
+            error.to_string().contains("never deletes permanently"),
+            "{error}"
         );
     }
 }

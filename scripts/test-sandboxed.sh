@@ -15,9 +15,11 @@
 #   2. Discovers the test executables from cargo's JSON artifact messages, so a stale binary in
 #      `target/debug/deps` is never executed by accident.
 #   3. Runs each executable under `sandbox-exec` with `HOME` and `TMPDIR` pointing at a fresh
-#      disposable fixture below `build/test-sandbox/`. The sandbox denies all network access, all
-#      writes outside that fixture (plus `/dev/null` and `/dev/tty`) and every signal to a process
-#      outside the sandbox, so a process-control test can only signal the children it started.
+#      disposable fixture below `build/test-sandbox/`. The sandbox denies TCP/UDP network access,
+#      all writes outside that fixture (plus `/dev/null` and `/dev/tty`) and every signal to a
+#      process outside the sandbox, so a process-control test can only signal the children it
+#      started. Local Unix-socket binds stay allowed for IPC fixtures; they are not network
+#      access.
 #      Before anything runs, a self-check proves each of these boundaries is enforced.
 #   4. Always runs `cargo test --workspace --doc` inside the same sandbox, with the doctest build
 #      directory below the fixture. Doctests execute through rustdoc, so they need their own
@@ -98,8 +100,10 @@ resolved_cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
 resolved_rustup_home="${RUSTUP_HOME:-${HOME}/.rustup}"
 
 mkdir -p "$FIXTURE_PARENT"
-run_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
-fixture="$(mktemp -d "$FIXTURE_PARENT/run-$run_id.XXXXXX")"
+# The fixture name is deliberately short. Tests bind Unix sockets under the disposable TMPDIR and
+# macOS limits a socket path to just under 104 bytes; a timestamped directory name leaves too
+# little room once the checkout path is long.
+fixture="$(mktemp -d "$FIXTURE_PARENT/sb.XXXXXX")"
 # Canonicalize so the fixture path has no symlinked ancestors, which the product rejects.
 fixture="$(cd "$fixture" && pwd -P)"
 fixture_home="$fixture/home"
@@ -116,7 +120,7 @@ cleanup() {
             echo "fixture kept at: $fixture"
         else
             case "$fixture" in
-                "$FIXTURE_PARENT"/run-*) rm -rf -- "$fixture" ;;
+                "$FIXTURE_PARENT"/sb.*) rm -rf -- "$fixture" ;;
                 *) echo "refusing to remove unexpected path: $fixture" >&2 ;;
             esac
         fi
@@ -138,10 +142,17 @@ mkdir -p \
     "$fixture_tmp"
 chmod 700 "$fixture_home/.Trash"
 
+# A local Unix socket is IPC, not network access: the runtime-inventory test binds and connects to
+# one to prove the Docker CLI is asked about the exact socket it discovered. TCP/UDP stays fully
+# denied. Socket binds and connects are restricted to paths below the fixture, so an existing
+# Docker socket, SSH agent or any other host IPC endpoint is unreachable even though it is a local
+# Unix socket. The self-check below proves both halves of that boundary.
 cat >"$profile_path" <<EOF
 (version 1)
 (allow default)
 (deny network*)
+(allow network-bind (local unix-socket (subpath "$fixture")))
+(allow network-outbound (remote unix-socket (subpath "$fixture")))
 (deny signal)
 (allow signal (target same-sandbox))
 (deny file-write*)
@@ -200,9 +211,9 @@ run_self_check() {
         echo "  failed: writes inside the fixture were rejected" >&2
         status=1
     fi
-    if sandboxed /usr/bin/touch "$FIXTURE_PARENT/self-check-escape-$run_id" >/dev/null 2>&1; then
+    if sandboxed /usr/bin/touch "$FIXTURE_PARENT/self-check-escape-$$" >/dev/null 2>&1; then
         echo "  failed: writes outside the fixture were allowed" >&2
-        rm -f -- "$FIXTURE_PARENT/self-check-escape-$run_id"
+        rm -f -- "$FIXTURE_PARENT/self-check-escape-$$"
         status=1
     else
         echo "  ok: writes outside the fixture are rejected"
@@ -223,6 +234,59 @@ run_self_check() {
         echo "  failed: a sandboxed process could not stop its own child" >&2
         status=1
     fi
+    # A fixture-local Unix socket must work: the container-runtime test binds and connects to one.
+    if sandboxed /usr/bin/python3 -c '
+import socket, sys
+path = sys.argv[1]
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(path)
+server.listen(1)
+client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+client.connect(path)
+client.close()
+server.close()
+' "$fixture_tmp/ipc-positive.sock" >/dev/null 2>&1; then
+        echo "  ok: fixture-local Unix socket IPC is allowed"
+    else
+        echo "  failed: fixture-local Unix socket IPC was rejected" >&2
+        status=1
+    fi
+    # A socket outside the fixture must be unreachable for both bind and connect. The listener is
+    # created by the harness, outside the sandbox, so this proves the profile rather than a missing
+    # server. It never touches a real Docker or SSH agent socket.
+    outside_socket="$FIXTURE_PARENT/ipc-outside-$$.sock"
+    rm -f "$outside_socket" "$FIXTURE_PARENT/ipc-outside-bind-$$.sock"
+    /usr/bin/python3 -c '
+import socket, sys, time
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(sys.argv[1])
+server.listen(2)
+time.sleep(20)
+' "$outside_socket" >/dev/null 2>&1 &
+    outside_listener=$!
+    sleep 1
+    if sandboxed /usr/bin/python3 -c '
+import socket, sys
+client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+client.connect(sys.argv[1])
+' "$outside_socket" >/dev/null 2>&1; then
+        echo "  failed: the sandbox connected to a Unix socket outside the fixture" >&2
+        status=1
+    else
+        echo "  ok: a Unix socket outside the fixture is unreachable"
+    fi
+    if sandboxed /usr/bin/python3 -c '
+import socket, sys
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(sys.argv[1])
+' "$FIXTURE_PARENT/ipc-outside-bind-$$.sock" >/dev/null 2>&1; then
+        echo "  failed: the sandbox bound a Unix socket outside the fixture" >&2
+        status=1
+    else
+        echo "  ok: binding a Unix socket outside the fixture is denied"
+    fi
+    kill "$outside_listener" 2>/dev/null || true
+    rm -f "$outside_socket" "$FIXTURE_PARENT/ipc-outside-bind-$$.sock"
     local probe_status=0
     run_network_probe || probe_status=$?
     if ((probe_status == 2)); then

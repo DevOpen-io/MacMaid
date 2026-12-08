@@ -15,13 +15,13 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::cancellation::CancellationToken;
 use crate::safety::dirs_home;
-use crate::system::{run_command, which, CommandResult};
+use crate::system::{run_command, CommandResult};
 
 /// How long a single `docker system df` call may run before it is abandoned.
 pub const DOCKER_DF_TIMEOUT: Duration = Duration::from_secs(10);
@@ -173,7 +173,9 @@ impl SystemProbe {
 impl RuntimeProbe for SystemProbe {
     fn socket_accepts(&self, socket: &Path) -> bool {
         match std::fs::symlink_metadata(socket) {
-            Ok(meta) if !meta.file_type().is_dir() => {}
+            // A symlink is never a runtime socket: connecting would follow it to whatever endpoint
+            // the link currently names, which need not be the one the inventory validated.
+            Ok(meta) if meta.file_type().is_socket() => {}
             _ => return false,
         }
         std::os::unix::net::UnixStream::connect(socket).is_ok()
@@ -211,24 +213,49 @@ impl RuntimeProbe for SystemProbe {
     }
 }
 
-/// The Docker CLI from `which` (which also checks the Homebrew prefixes) or the CLIs bundled
-/// with Docker Desktop and OrbStack.
+/// The Docker CLI from the fixed install locations only.
+///
+/// `PATH` is deliberately not consulted: the CLI is asked for read-only `system df` output, but a
+/// binary named `docker` earlier in the environment must not be able to answer for a runtime.
 pub fn resolve_docker_cli(home: &Path) -> Option<PathBuf> {
-    if let Some(found) = which("docker") {
-        return Some(found);
-    }
     [
+        PathBuf::from("/opt/homebrew/bin/docker"),
+        PathBuf::from("/usr/local/bin/docker"),
         home.join(".docker/bin/docker"),
         PathBuf::from("/Applications/Docker.app/Contents/Resources/bin/docker"),
         home.join(".orbstack/bin/docker"),
         PathBuf::from("/Applications/OrbStack.app/Contents/MacOS/xbin/docker"),
     ]
     .into_iter()
-    .find(|candidate| {
-        use std::os::unix::fs::PermissionsExt;
-        candidate
-            .metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    .find(|candidate| docker_candidate_allowed(home, candidate))
+}
+
+/// Accept a fixed Docker CLI path only when it is an executable whose resolved target stays in an
+/// expected installation prefix. This allows the standard Homebrew and Docker Desktop symlinks
+/// without letting an arbitrary link at the fixed path execute something unrelated.
+fn docker_candidate_allowed(home: &Path, candidate: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if !candidate
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    {
+        return false;
+    }
+    let Ok(target) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    let roots = [
+        PathBuf::from("/opt/homebrew"),
+        PathBuf::from("/usr/local"),
+        PathBuf::from("/Applications/Docker.app"),
+        PathBuf::from("/Applications/OrbStack.app"),
+        home.join(".docker"),
+        home.join(".orbstack"),
+    ];
+    roots.into_iter().any(|root| {
+        std::fs::canonicalize(&root)
+            .map(|root| target.starts_with(root))
+            .unwrap_or_else(|_| target.starts_with(root))
     })
 }
 
@@ -841,5 +868,31 @@ mod tests {
                 "accepted {target}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod docker_resolution_tests {
+    use super::docker_candidate_allowed;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_docker_symlink_must_resolve_inside_an_expected_prefix() {
+        let home = tempfile::tempdir().expect("home");
+        let internal = home.path().join(".docker/bin/docker");
+        std::fs::create_dir_all(internal.parent().expect("parent")).expect("bin");
+        std::fs::write(&internal, "#!/bin/sh\nexit 0\n").expect("docker");
+        std::fs::set_permissions(&internal, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let fixed = home.path().join("docker-link");
+        std::os::unix::fs::symlink(&internal, &fixed).expect("symlink");
+        assert!(docker_candidate_allowed(home.path(), &fixed));
+
+        let outside = tempfile::tempdir().expect("outside");
+        let foreign = outside.path().join("docker");
+        std::fs::write(&foreign, "#!/bin/sh\nexit 0\n").expect("foreign");
+        std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let escape = home.path().join("docker-escape");
+        std::os::unix::fs::symlink(&foreign, &escape).expect("escape");
+        assert!(!docker_candidate_allowed(home.path(), &escape));
     }
 }

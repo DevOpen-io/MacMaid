@@ -34,6 +34,29 @@ English and Turkish, in light and dark appearance.
 - **History & Recovery** — operation history and restore of items still in the Trash.
 - **Settings** — English/Turkish, light/dark, protected-path whitelist and update checks.
 
+## Screenshots
+
+Every screenshot is rendered by `crates/macmaid-gui/examples/ui_visual_capture.rs` with synthetic
+fixture data: no user folder is scanned and nothing is staged or executed.
+
+| Smart Clean (dark) | Storage Treemap |
+| --- | --- |
+| ![Smart Clean](docs/screenshots/smart-clean-dark-en.jpg) | ![Storage Treemap](docs/screenshots/treemap-dark-en.jpg) |
+
+| Safety review | App Uninstaller |
+| --- | --- |
+| ![Safety review](docs/screenshots/review-dark-en.jpg) | ![App Uninstaller](docs/screenshots/apps-dark-en.jpg) |
+
+| Developer Storage | Duplicate Finder |
+| --- | --- |
+| ![Developer Storage](docs/screenshots/developer-dark-en.jpg) | ![Duplicate Finder](docs/screenshots/duplicates-dark-en.jpg) |
+
+The same views in the light appearance and in Turkish:
+
+| Smart Clean (light) | Smart Clean (Türkçe) |
+| --- | --- |
+| ![Smart Clean light](docs/screenshots/smart-clean-light-en.jpg) | ![Smart Clean Turkish](docs/screenshots/smart-clean-dark-tr.jpg) |
+
 ## Safety
 
 - Runs as a normal user; never uses `sudo`.
@@ -49,7 +72,7 @@ English and Turkish, in light and dark appearance.
 
 - macOS 13 Ventura or newer
 - Apple Silicon or Intel: the packaged DMG / Homebrew build is universal (arm64 + x86_64)
-- Rust 1.87+ to build from source
+- Rust 1.88+ to build from source
 - Full Disk Access is optional
 
 ## Install
@@ -87,8 +110,13 @@ make check                  # fmt, clippy and tests
 make build-app              # build MacMaid.app
 make dmg                    # build the DMG
 BUILD_ARCH=universal make dmg  # build the universal (arm64 + x86_64) release DMG
-./scripts/test-sandboxed.sh # full suite with network and write isolation
+./scripts/test-sandboxed.sh # full suite with network, IPC and write isolation
+./scripts/bench/fixtures.sh build/bench/home-1k 1000   # disposable benchmark home
+./scripts/manual-smoke.sh setup                        # fixture for the human review test
 ```
+
+The mandatory human review/cancel/execute/restore checklist is in
+[`docs/MANUAL_SMOKE_TEST.md`](docs/MANUAL_SMOKE_TEST.md).
 
 ## Data
 

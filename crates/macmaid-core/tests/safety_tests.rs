@@ -330,3 +330,33 @@ fn test_protected_process_termination_refusal() {
     let res1 = mem.terminate_process_checked(1, None, None, false);
     assert!(res1.is_err());
 }
+
+#[test]
+fn a_decomposed_name_is_still_protected_by_a_composed_whitelist_rule() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = std::fs::canonicalize(temp.path()).expect("canonical tempdir");
+    let config_dir = temp.join("config");
+    std::fs::create_dir_all(&config_dir).expect("config dir");
+    let whitelist = config_dir.join("whitelist");
+    // The rule is written in composed form (é = U+00E9), like most user input.
+    std::fs::write(&whitelist, "~/Belgeler/Caf\u{e9}/*.txt\n").expect("whitelist");
+    let config = macmaid_core::config::Config {
+        config_dir,
+        whitelist_path: whitelist,
+        settings_path: temp.join("settings.json"),
+    };
+    // APFS may report the same name decomposed (e + U+0301).
+    let decomposed = PathBuf::from("/Users/tester/Belgeler/Cafe\u{301}/gizli.txt");
+    let composed = PathBuf::from("/Users/tester/Belgeler/Caf\u{e9}/gizli.txt");
+
+    std::fs::write(
+        &config.whitelist_path,
+        "/Users/tester/Belgeler/Caf\u{e9}/*.txt\n",
+    )
+    .expect("absolute whitelist");
+    assert!(config.is_protected(&decomposed).expect("protection query"));
+    assert!(config.is_protected(&composed).expect("protection query"));
+    assert!(!config
+        .is_protected(&PathBuf::from("/Users/tester/Belgeler/other/gizli.txt"))
+        .expect("protection query"));
+}
